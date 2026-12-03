@@ -542,34 +542,47 @@ class WelmDSparkBackbone(DFlashDraftModel):
         get_embedding: bool = False,
         pp_proxy_tensors=None,
     ) -> LogitsProcessorOutput:
-        K = self.block_size
+        K = self.block_size  # trained block; runtime block Kr may be shorter
         T = positions.shape[0]
         if T == 0:
             return LogitsProcessorOutput(next_token_logits=None, hidden_states=positions.new_empty((0, int(self.config.hidden_size)), dtype=self.fc.weight.dtype))
-        if T % K:
-            raise RuntimeError(f"WeLM dspark: {T} block tokens not a multiple of K={K}")
-        bs = T // K
+        bs = int(forward_batch.req_pool_indices.shape[0])
+        if bs == 0 or T % bs:
+            raise RuntimeError(f"WeLM dspark: {T} block tokens for {bs} requests")
+        Kr = T // bs
+        if Kr > K:
+            raise RuntimeError(f"WeLM dspark: runtime block {Kr} > trained {K}")
         if input_embeds is None:
             input_embeds = self.forward_embed(input_ids)
         H = input_embeds.shape[-1]
-        emb = input_embeds.view(bs, K, H)
+        emb = input_embeds.view(bs, Kr, H)
         rows = forward_batch.req_pool_indices[:bs]
-        pos2 = positions.view(bs, K)
+        pos2 = positions.view(bs, Kr)
         pos0 = pos2[:, 0]
-        bonus = input_ids.view(bs, K)[:, 0]
+        bonus = input_ids.view(bs, Kr)[:, 0]
+        if Kr < K:
+            # Block attention is non-causal: slot 0 saw the mask slots in
+            # training, so compute the full trained block and keep Kr slots.
+            mid = torch.full((1,), int(self.config.mask_token_id), dtype=input_ids.dtype, device=input_ids.device)
+            mrow = self.forward_embed(mid).view(1, 1, H).expand(bs, K - Kr, H)
+            emb = torch.cat((emb, mrow.to(emb.dtype)), 1)
+            pos2 = pos0.unsqueeze(1) + torch.arange(K, device=pos0.device, dtype=pos0.dtype)
+        positions_full = pos2.reshape(-1)
 
         e_bonus = self._bonus_input(bonus, rows, pos0, emb[:, 0]).to(self.fc.weight.dtype)
         h_anchor = self.anchor_buf[rows.to(torch.int64)]
         z = self.eh_proj(torch.cat((self.e_norm(e_bonus.contiguous()), self.h_norm(h_anchor)), -1))
-        u = torch.cat((z.unsqueeze(1).to(emb.dtype), emb[:, 1:]), 1).reshape(T, H)
+        u = torch.cat((z.unsqueeze(1).to(emb.dtype), emb[:, 1:]), 1).reshape(bs * K, H)
 
         anchor = pos0.to(torch.int64) - 1
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
             k_ctx, v_ctx, valid = self._gather_ctx(attn.attn.layer_id, rows, anchor)
-            u = u + attn(layer.input_layernorm(u), positions, k_ctx, v_ctx, valid, bs, K)
+            u = u + attn(layer.input_layernorm(u), positions_full, k_ctx, v_ctx, valid, bs, K)
             u = u + layer.mlp(layer.post_attention_layernorm(u))
         out = self.norm(u)
+        if Kr < K:
+            out = out.view(bs, K, H)[:, :Kr].reshape(bs * Kr, H)
         _dump(
             "block", input_ids=input_ids, positions=positions, rows=rows,
             e_bonus=e_bonus, h_anchor=h_anchor, hidden=out,
