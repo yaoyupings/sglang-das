@@ -1108,13 +1108,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 f"the number of experts {config.num_experts}."
             )
 
-        moe_clamp_limits = getattr(config, "moe_expert_swiglu_clamp_limit_layerwise", [])
+        moe_clamp_limits = getattr(config, "moe_expert_swiglu_clamp_limit_layerwise", None) or []  # 1112 config ships null
         moe_clamp_limit = (
             moe_clamp_limits[layer_id]
             if layer_id < len(moe_clamp_limits) and moe_clamp_limits[layer_id] > 0
             else None
         )
-        shared_clamp_limits = getattr(config, "shared_expert_swiglu_clamp_limit_layerwise", [])
+        shared_clamp_limits = getattr(config, "shared_expert_swiglu_clamp_limit_layerwise", None) or []  # 1112 config ships null
         shared_clamp_limit = (
             shared_clamp_limits[layer_id]
             if layer_id < len(shared_clamp_limits) and shared_clamp_limits[layer_id] > 0
@@ -3109,6 +3109,21 @@ class Qwen2MoeModel(nn.Module):
                             eps=self.norm.eps,
                         )
 
+        if getattr(self, "welm_capture_prenorm", False) and len(aux_hidden_states) > 0:
+            # WeLM dspark: 6th feature = pre-final-norm hidden (h_anchor).  A
+            # KV-mirror prefill has already cut rows to one per request; put
+            # them back on their token rows so all features stay row-aligned.
+            n = aux_hidden_states[0].shape[0]
+            pre = pre_norm_hidden_states
+            if pre is None:
+                pre = aux_hidden_states[0].new_zeros(aux_hidden_states[0].shape)
+            elif pre.shape[0] != n:
+                full = pre.new_zeros((n, pre.shape[-1]))
+                idx = forward_batch.custom_last_index
+                if idx is not None and idx.shape[0] == pre.shape[0]:
+                    full[idx] = pre
+                pre = full
+            aux_hidden_states.append(pre)
         if (
             len(aux_hidden_states) == 0
             and forward_batch.capture_hidden_mode.need_capture()
@@ -3663,6 +3678,23 @@ class WeLMV4MoeForCausalLM(nn.Module):
             num_logical_experts=config.num_experts,
             num_groups=None,
         )
+
+    def get_input_embeddings(self):
+        return self.model.embed_tokens
+
+    def set_dspark_layers_to_capture(self, layer_ids: List[int]) -> None:
+        # WeLM dspark v27.2: ids are HF layer outputs, -1 = input to layer 0
+        # (OE-blended embedding).  Capture happens before layer id+1; the
+        # pre-final-norm hidden is appended as the last feature.
+        if not self.pp_group.is_last_rank:
+            return
+        self.capture_aux_hidden_states = True
+        # id L = output of layer L = captured before layer L+1 (verified
+        # against the customer capture: +1 cos 0.99, +0 cos 0.91); -1 -> 0.
+        # All captures sit before the kv-mirror layers (33..47), so rows are
+        # never pruned.
+        self.model.layers_to_capture = [int(i) + 1 for i in layer_ids]
+        self.model.welm_capture_prenorm = True
 
     def set_eagle3_layers_to_capture(self, layer_ids: Optional[List[int]] = None):
         if not self.pp_group.is_last_rank:

@@ -334,7 +334,9 @@ class TargetVerifyExecutor:
             raise RuntimeError("DSpark verify requires target hidden states, got None.")
         hidden = hidden.view(bs, self.verify_num_draft_tokens, -1)
         state_slot = None
-        if is_unified_kv_triton():
+        if is_unified_kv_triton() or getattr(
+            self.kv_injector.draft_model, "welm_wants_state_slot", False
+        ):
             # unified_kv needs the per-token draft req slot to address the SWA ring
             # (state_slot * ring + pos % ring). Verify tokens are the latest in each
             # req so they always fall in the window; the commit gate (via commit_lens

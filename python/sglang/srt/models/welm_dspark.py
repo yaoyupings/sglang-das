@@ -1,0 +1,624 @@
+"""WeLM-v4.5 dspark v27.2 draft ("dense_front", anchor-SWA, Markov head).
+
+Port of the customer's standalone reference (`modeling_draft.py` in the
+welm45-dspark-v27.2 release) onto the sglang DSPARK runtime.  It differs from
+the stock `DSparkDraftModel` (models/dspark.py + models/dflash.py) in seven ways,
+all of which change the numbers:
+
+  1. attention sink per head, folded into the softmax denominator;
+  2. RMSNorm on the attention output *after* o_proj (o_norm);
+  3. no q_norm (only k_norm);
+  4. softmax scale carries the YaRN mscale squared: d^-0.5 * (0.1 ln f + 1)^2;
+  5. RoPE covers only the trailing `qk_rope_head_dim` lanes, with the
+     reference's own YaRN frequencies and no mscale on cos/sin;
+  6. slot 0 of each block is eh_proj(cat(e_norm(e_bonus), h_norm(h_anchor)))
+     where e_bonus is the over-encoding-blended input of the bonus token and
+     h_anchor is the target's pre-final-norm hidden at the anchor position;
+  7. anchor-SWA: every query slot of a block sees the same context window
+     [anchor - swa + 1, anchor] plus the whole block (non-causal inside it).
+
+The block attention is computed here directly (gather the context K/V from the
+draft pool + the block's own K/V, dense softmax with sink).  It never goes
+through the attention backend, so the backend's per-query sliding window and
+causal mask cannot leak in, and it is CUDA-graph safe (static shapes, no host
+syncs).
+
+Context features come from the target (welmv4.set_dspark_layers_to_capture):
+  [ e (input to layer 0, OE-blended), out(9), out(17), out(25), out(32), prenorm ]
+each `hidden_size` wide.  The first five feed fc (= reference main_proj); the
+last is stored per request as h_anchor.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+from types import SimpleNamespace
+from typing import Iterable, Optional, Tuple
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.linear import (
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
+    RowParallelLinear,
+)
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.dflash import DFlashDraftModel
+from sglang.srt.models.dspark import DSparkDraftMixin
+from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import add_prefix
+
+logger = logging.getLogger(__name__)
+
+# Debug: WELM_DSPARK_DUMP=<dir> saves the first WELM_DSPARK_DUMP_N injections and
+# block forwards (TP rank 0, eager only -- run with --disable-cuda-graph) for the
+# online parity check against the customer's reference code.
+_DUMP_DIR = os.environ.get("WELM_DSPARK_DUMP", "")
+_DUMP_N = int(os.environ.get("WELM_DSPARK_DUMP_N", "4"))
+_DUMP_MIN_ROWS = int(os.environ.get("WELM_DSPARK_DUMP_MIN_ROWS", "0"))
+_dump_counts = {}
+_dump_armed = [_DUMP_MIN_ROWS <= 0]
+
+
+def _dump(kind: str, **tensors) -> None:
+    if not _DUMP_DIR or torch.cuda.is_current_stream_capturing():
+        return
+    if int(get_parallel().tp_rank) != 0:
+        return
+    if not _dump_armed[0]:
+        # Skip warmup traffic: arm at the first injection of >= MIN_ROWS rows.
+        th = tensors.get("target_hidden")
+        if kind != "inject" or th is None or th.shape[0] < _DUMP_MIN_ROWS:
+            return
+        _dump_armed[0] = True
+    n = _dump_counts.get(kind, 0)
+    if n >= _DUMP_N:
+        return
+    _dump_counts[kind] = n + 1
+    os.makedirs(_DUMP_DIR, exist_ok=True)
+    torch.save(
+        {k: (v.detach().cpu() if torch.is_tensor(v) else v) for k, v in tensors.items()},
+        os.path.join(_DUMP_DIR, f"{kind}_{n}.pt"),
+    )
+
+# Number of `hidden_size`-wide features the target hands over per token.
+WELM_DSPARK_NUM_CTX_FEATURES = 5  # e, out9, out17, out25, out32  -> fc
+WELM_DSPARK_NUM_TARGET_FEATURES = 6  # ... + pre-final-norm hidden  -> h_anchor
+
+
+# --------------------------------------------------------------------------- #
+# Pure-torch math, shared with the offline parity test.                       #
+# --------------------------------------------------------------------------- #
+def welm_dspark_inv_freq(
+    *, rope_dim: int, theta: float, factor: float, orig_max: int,
+    beta_fast: float, beta_slow: float,
+) -> torch.Tensor:
+    """YaRN frequencies exactly as the reference `Rotary.__init__` builds them
+    (fp32), for the trailing `rope_dim` lanes."""
+    i = torch.arange(0, rope_dim, 2).float()
+    extrap = 1 / theta ** (i / rope_dim)
+
+    def correction(n):
+        return rope_dim * math.log(orig_max / (n * 2 * math.pi)) / (2 * math.log(theta))
+
+    lo = max(math.floor(correction(beta_fast)), 0)
+    hi = max(min(math.ceil(correction(beta_slow)), rope_dim - 1), lo + 1)
+    ramp = ((torch.arange(rope_dim // 2).float() - lo) / (hi - lo)).clamp(0, 1)
+    return extrap / factor * ramp + extrap * (1 - ramp)
+
+
+def welm_dspark_apply_tail_rope(
+    x: torch.Tensor, positions: torch.Tensor, inv_freq: torch.Tensor
+) -> torch.Tensor:
+    """Rotate the trailing len(inv_freq)*2 lanes of x[..., head_dim] (neox halves).
+
+    x: [N, heads, head_dim]; positions: [N] absolute.  Angles in fp64: RoPE is
+    relative, so absolute positions give the reference's local-coordinate
+    result exactly, but only if pos*freq is not rounded at 1e5-scale positions.
+    """
+    rope_dim = inv_freq.numel() * 2
+    angle = positions.to(torch.float64).unsqueeze(-1) * inv_freq.to(
+        device=x.device, dtype=torch.float64
+    )
+    cos = angle.cos().to(torch.float32).unsqueeze(1)
+    sin = angle.sin().to(torch.float32).unsqueeze(1)
+    head = x[..., :-rope_dim]
+    a, b = x[..., -rope_dim:].float().chunk(2, -1)
+    rot = torch.cat((a * cos - b * sin, a * sin + b * cos), -1).to(x.dtype)
+    return torch.cat((head, rot), -1)
+
+
+def welm_dspark_block_attention(
+    q: torch.Tensor,  # [bs, K, nh, d]
+    k_blk: torch.Tensor,  # [bs, K, nkv, d]
+    v_blk: torch.Tensor,  # [bs, K, nkv, d]
+    k_ctx: torch.Tensor,  # [bs, W, nkv, d]
+    v_ctx: torch.Tensor,  # [bs, W, nkv, d]
+    ctx_valid: torch.Tensor,  # [bs, W] bool
+    sink: torch.Tensor,  # [nh]
+    scale: float,
+) -> torch.Tensor:
+    """Every block slot attends to the same W context keys plus all K block keys,
+    with a per-head sink logit in the denominator.  Returns [bs, K, nh*d]."""
+    bs, K, nh, d = q.shape
+    nkv = k_blk.shape[2]
+    rep = nh // nkv
+    k = torch.cat((k_ctx, k_blk), 1).float()  # [bs, S, nkv, d]
+    v = torch.cat((v_ctx, v_blk), 1).float()
+    S = k.shape[1]
+    # head h uses kv head h // rep (reference repeat_interleave on dim 2)
+    qg = q.float().view(bs, K, nkv, rep, d).permute(0, 2, 3, 1, 4).reshape(bs, nkv, rep * K, d)
+    kt = k.permute(0, 2, 3, 1)  # [bs, nkv, d, S]
+    scores = torch.matmul(qg, kt) * scale  # [bs, nkv, rep*K, S]
+    valid = torch.cat(
+        (ctx_valid, torch.ones(bs, K, dtype=torch.bool, device=q.device)), 1
+    )
+    scores = scores.masked_fill(~valid[:, None, None, :], float("-inf"))
+    s = sink.float().view(nkv, rep, 1).expand(nkv, rep, K).reshape(1, nkv, rep * K, 1)
+    m = torch.maximum(scores.amax(-1, keepdim=True), s)
+    p = torch.exp(scores - m)
+    denom = p.sum(-1, keepdim=True) + torch.exp(s - m)
+    out = torch.matmul(p / denom, v.permute(0, 2, 1, 3))  # [bs, nkv, rep*K, d]
+    out = out.view(bs, nkv, rep, K, d).permute(0, 3, 1, 2, 4).reshape(bs, K, nh * d)
+    return out.to(q.dtype)
+
+
+# --------------------------------------------------------------------------- #
+# Modules                                                                     #
+# --------------------------------------------------------------------------- #
+class WelmDSparkAttention(nn.Module):
+    def __init__(self, config, layer_id: int, quant_config=None, prefix: str = ""):
+        super().__init__()
+        hidden = int(config.hidden_size)
+        par = get_parallel()
+        tp_size, tp_rank = int(par.tp_size), int(par.tp_rank)
+        self.total_num_heads = int(config.num_attention_heads)
+        self.total_num_kv_heads = int(config.num_key_value_heads)
+        self.head_dim = int(config.head_dim)
+        if self.total_num_heads % tp_size or self.total_num_kv_heads % tp_size:
+            raise ValueError(
+                "WeLM dspark draft needs heads divisible by tp: "
+                f"heads={self.total_num_heads} kv={self.total_num_kv_heads} tp={tp_size}"
+            )
+        self.num_heads = self.total_num_heads // tp_size
+        self.num_kv_heads = self.total_num_kv_heads // tp_size
+        self.q_size = self.num_heads * self.head_dim
+        self.kv_size = self.num_kv_heads * self.head_dim
+        self.tp_rank = tp_rank
+        eps = float(config.rms_norm_eps)
+
+        self.qkv_proj = QKVParallelLinear(
+            hidden_size=hidden,
+            head_size=self.head_dim,
+            total_num_heads=self.total_num_heads,
+            total_num_kv_heads=self.total_num_kv_heads,
+            bias=False,
+            quant_config=quant_config,
+            prefix=add_prefix("qkv_proj", prefix),
+        )
+        self.o_proj = RowParallelLinear(
+            self.total_num_heads * self.head_dim,
+            hidden,
+            bias=False,
+            quant_config=quant_config,
+            prefix=add_prefix("o_proj", prefix),
+        )
+        self.k_norm = RMSNorm(self.head_dim, eps=eps)
+        self.o_norm = RMSNorm(hidden, eps=eps)
+        # Full (unsharded) sink; forward narrows to this rank's heads.
+        self.attn_sink = nn.Parameter(
+            torch.zeros(self.total_num_heads), requires_grad=False
+        )
+
+        # transformers>=5 folds rope_theta into rope_parameters/rope_scaling.
+        rs = dict(getattr(config, "rope_scaling", None) or getattr(config, "rope_parameters", None) or {})
+        theta = getattr(config, "rope_theta", None) or rs["rope_theta"]
+        self.register_buffer(
+            "inv_freq",
+            welm_dspark_inv_freq(
+                rope_dim=int(config.qk_rope_head_dim),
+                theta=float(theta),
+                factor=float(rs["factor"]),
+                orig_max=int(rs["original_max_position_embeddings"]),
+                beta_fast=float(rs["beta_fast"]),
+                beta_slow=float(rs["beta_slow"]),
+            ),
+            persistent=False,
+        )
+        self.scale = self.head_dim ** -0.5 * (0.1 * math.log(float(rs["factor"])) + 1.0) ** 2
+
+        # Only used as the layer handle for pool.set_kv_buffer(); never called.
+        self.attn = RadixAttention(
+            num_heads=self.num_heads,
+            head_dim=self.head_dim,
+            scaling=self.scale,
+            num_kv_heads=self.num_kv_heads,
+            layer_id=layer_id,
+        )
+
+    def local_sink(self) -> torch.Tensor:
+        s = self.tp_rank * self.num_heads
+        return self.attn_sink[s : s + self.num_heads]
+
+    def kv_from_hidden(
+        self, h: torch.Tensor, positions: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        w = self.qkv_proj.weight[self.q_size : self.q_size + 2 * self.kv_size]
+        kv = F.linear(h, w)
+        k, v = kv.split([self.kv_size, self.kv_size], -1)
+        k = self.k_norm(k.reshape(-1, self.head_dim)).view(-1, self.num_kv_heads, self.head_dim)
+        k = welm_dspark_apply_tail_rope(k, positions, self.inv_freq)
+        return k, v.reshape(-1, self.num_kv_heads, self.head_dim)
+
+    def forward(
+        self,
+        h: torch.Tensor,  # [bs*K, hidden]
+        positions: torch.Tensor,  # [bs*K]
+        k_ctx: torch.Tensor,
+        v_ctx: torch.Tensor,
+        ctx_valid: torch.Tensor,
+        bs: int,
+        K: int,
+    ) -> torch.Tensor:
+        qkv, _ = self.qkv_proj(h)
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], -1)
+        q = welm_dspark_apply_tail_rope(
+            q.reshape(-1, self.num_heads, self.head_dim), positions, self.inv_freq
+        )
+        k = self.k_norm(k.reshape(-1, self.head_dim)).view(-1, self.num_kv_heads, self.head_dim)
+        k = welm_dspark_apply_tail_rope(k, positions, self.inv_freq)
+        v = v.reshape(-1, self.num_kv_heads, self.head_dim)
+        out = welm_dspark_block_attention(
+            q.view(bs, K, self.num_heads, self.head_dim),
+            k.view(bs, K, self.num_kv_heads, self.head_dim),
+            v.view(bs, K, self.num_kv_heads, self.head_dim),
+            k_ctx,
+            v_ctx,
+            ctx_valid,
+            self.local_sink(),
+            self.scale,
+        )
+        out, _ = self.o_proj(out.view(bs * K, -1))
+        return self.o_norm(out)
+
+
+class WelmDSparkMLP(nn.Module):
+    def __init__(self, config, quant_config=None, prefix: str = ""):
+        super().__init__()
+        hidden, inter = int(config.hidden_size), int(config.intermediate_size)
+        self.gate_up_proj = MergedColumnParallelLinear(
+            hidden, [inter] * 2, bias=False, quant_config=quant_config,
+            prefix=add_prefix("gate_up_proj", prefix),
+        )
+        self.down_proj = RowParallelLinear(
+            inter, hidden, bias=False, quant_config=quant_config,
+            prefix=add_prefix("down_proj", prefix),
+        )
+        self.act_fn = SiluAndMul()
+
+    def forward(self, x):
+        gu, _ = self.gate_up_proj(x)
+        x, _ = self.down_proj(self.act_fn(gu))
+        return x
+
+
+class WelmDSparkLayer(nn.Module):
+    def __init__(self, config, layer_id: int, quant_config=None, prefix: str = ""):
+        super().__init__()
+        eps = float(config.rms_norm_eps)
+        self.input_layernorm = RMSNorm(int(config.hidden_size), eps=eps)
+        self.self_attn = WelmDSparkAttention(
+            config, layer_id, quant_config, add_prefix("self_attn", prefix)
+        )
+        self.post_attention_layernorm = RMSNorm(int(config.hidden_size), eps=eps)
+        self.mlp = WelmDSparkMLP(config, quant_config, add_prefix("mlp", prefix))
+
+
+class WelmDSparkBackbone(DFlashDraftModel):
+    """Replaces DFlashDraftModel.__init__/forward; keeps its type so every
+    isinstance / attribute probe in the DFLASH-family runtime still matches."""
+
+    supports_fused_context_kv = False
+    uses_own_vocab_modules = False
+    # Ask TargetHiddenKvInjector for per-row request slots (h_anchor bookkeeping).
+    welm_wants_state_slot = True
+
+    def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+        nn.Module.__init__(self)
+        self.config = config
+        hidden = int(config.hidden_size)
+        eps = float(config.rms_norm_eps)
+        n_layers = int(config.num_hidden_layers)
+        self.block_size = int(config.dspark_block_size)
+        self.swa = int(config.dspark_swa)
+        self.candidate_selector = None
+        self.num_context_features = WELM_DSPARK_NUM_CTX_FEATURES
+
+        self.layers = nn.ModuleList(
+            [
+                WelmDSparkLayer(config, i, quant_config, add_prefix(f"layers.{i}", prefix))
+                for i in range(n_layers)
+            ]
+        )
+        self.norm = RMSNorm(hidden, eps=eps)  # reference head_norm
+        # build_ctx: main_norm(main_proj(cat(l0, aux))); l0 = layer-0 input norm of e
+        self.l0_norm = RMSNorm(hidden, eps=eps)
+        self.fc = nn.Linear(WELM_DSPARK_NUM_CTX_FEATURES * hidden, hidden, bias=False)
+        self.hidden_norm = RMSNorm(hidden, eps=eps)  # reference main_norm
+        # build_input: eh_proj(cat(e_norm(e_bonus), h_norm(h_anchor)))
+        self.e_norm = RMSNorm(hidden, eps=eps)
+        self.h_norm = RMSNorm(hidden, eps=eps)
+        self.eh_proj = nn.Linear(2 * hidden, hidden, bias=True)
+
+        # Runtime handles, set by welm_attach_runtime() before graph capture.
+        self._target_model = None
+        self._draft_pool = None
+        self._req_to_token = None
+        self._ngram_ring = None
+        self.anchor_buf: Optional[torch.Tensor] = None
+        self._anchor_dummy_row = 0
+        self._warned = set()
+
+    # ---- runtime wiring -------------------------------------------------- #
+    def welm_attach_runtime(self, *, target_model, draft_pool, req_to_token) -> None:
+        from sglang.srt.models.welmv4 import WelmSpecNgramRing
+
+        self._target_model = target_model
+        # The draft KV pool is allocated after the worker is built, so accept
+        # a zero-arg resolver and bind/validate on first use (_pool()).
+        self._draft_pool = None
+        self._draft_pool_resolver = draft_pool if callable(draft_pool) else (lambda: draft_pool)
+        self._req_to_token = req_to_token
+        dev = self.fc.weight.device
+        rows = int(req_to_token.shape[0])
+        self._anchor_dummy_row = rows
+        self.anchor_buf = torch.zeros(
+            rows + 1, int(self.config.hidden_size), dtype=self.fc.weight.dtype, device=dev
+        )
+        self._ngram_ring = WelmSpecNgramRing.ensure(dev)
+        logger.info(
+            "WeLM dspark draft attached: req rows=%d, swa=%d, block=%d",
+            rows, self.swa, self.block_size,
+        )
+
+    def _pool(self):
+        if self._draft_pool is None:
+            pool = self._draft_pool_resolver()
+            k0 = pool.k_buffer[0]
+            if k0.dtype != torch.bfloat16:
+                raise ValueError(
+                    "WeLM dspark draft reads its KV pool directly and needs it in bf16; got "
+                    f"{k0.dtype}. Pass --speculative-draft-kv-cache-dtype bfloat16."
+                )
+            if k0.dim() != 4:
+                raise ValueError(f"unexpected draft KV layout {tuple(k0.shape)}")
+            logger.info("WeLM dspark draft KV pool bound: k_buffer[0]=%s page_size=%d",
+                        tuple(k0.shape), int(pool.page_size))
+            self._draft_pool = pool
+        return self._draft_pool
+
+    def _warn_once(self, key, msg):
+        if key not in self._warned:
+            self._warned.add(key)
+            logger.warning(msg)
+
+    def set_block_size(self, block_size: int) -> None:
+        if int(block_size) != self.block_size:
+            # Trained block structure (anchor slot + block_size-1 masks) is
+            # fixed; a shorter proposal is fine (the worker slices), a longer
+            # one is not what the model was trained for.
+            self._warn_once("bs", f"WeLM dspark: runtime block {block_size} != trained {self.block_size}")
+        self.block_size = int(block_size)
+
+    def get_attention_sliding_window_size(self):
+        return None
+
+    # ---- context features ------------------------------------------------ #
+    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        H = int(self.config.hidden_size)
+        if target_hidden.shape[-1] != WELM_DSPARK_NUM_TARGET_FEATURES * H:
+            raise ValueError(
+                f"WeLM dspark expects {WELM_DSPARK_NUM_TARGET_FEATURES}x{H} target "
+                f"features per token, got {tuple(target_hidden.shape)}"
+            )
+        # WeLM keeps the residual stream in fp32; the draft (and the customer's
+        # capture) is bf16.
+        th = target_hidden[:, : WELM_DSPARK_NUM_CTX_FEATURES * H].to(self.fc.weight.dtype)
+        e = th[:, :H]
+        aux = th[:, H:]
+        x = torch.cat((self.l0_norm(e.contiguous()), aux), -1)
+        return self.hidden_norm(self.fc(x))
+
+    def project_target_hidden_partial(self, *a, **k):
+        raise NotImplementedError("WeLM dspark draft does not support PP partial projection")
+
+    def write_target_hidden_kv(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        pool,
+        positions: torch.Tensor,
+        cache_loc: torch.Tensor,
+        cache_loc_2d: Optional[torch.Tensor] = None,
+        commit_lens: Optional[torch.Tensor] = None,
+        state_slot: Optional[torch.Tensor] = None,
+        final_pos: Optional[torch.Tensor] = None,
+    ) -> None:
+        H = int(self.config.hidden_size)
+        ctx = self.project_target_hidden(target_hidden)
+        positions = positions.to(torch.int64)
+        for layer in self.layers:
+            attn = layer.self_attn
+            k, v = attn.kv_from_hidden(ctx, positions)
+            if cache_loc_2d is not None and commit_lens is not None:
+                pool.set_kv_buffer_prefix_valid(attn.attn, cache_loc_2d, commit_lens, k, v, None, None)
+            else:
+                pool.set_kv_buffer(attn.attn, cache_loc, k, v, None, None)
+        _dump(
+            "inject", target_hidden=target_hidden, positions=positions,
+            state_slot=state_slot, final_pos=final_pos, commit_lens=commit_lens,
+            cache_loc_2d=cache_loc_2d,
+        )
+        self._record_anchor(
+            hpre=target_hidden[:, WELM_DSPARK_NUM_CTX_FEATURES * H :],
+            positions=positions,
+            cache_loc_2d=cache_loc_2d,
+            commit_lens=commit_lens,
+            state_slot=state_slot,
+            final_pos=final_pos,
+        )
+
+    def _record_anchor(self, *, hpre, positions, cache_loc_2d, commit_lens, state_slot, final_pos):
+        if self.anchor_buf is None:
+            raise RuntimeError("WeLM dspark: welm_attach_runtime() was not called")
+        if state_slot is None:
+            self._warn_once(
+                "noslot", "WeLM dspark: injection without state_slot; h_anchor not updated"
+            )
+            return
+        hpre = hpre.to(self.anchor_buf.dtype)
+        slot = state_slot.to(torch.int64)
+        if cache_loc_2d is not None and commit_lens is not None:
+            # verify: rows [bs, W]; the anchor is the last committed row.
+            bsz, W = cache_loc_2d.shape
+            j = (commit_lens.to(torch.int64) - 1).clamp(0, W - 1)
+            ar = torch.arange(bsz, device=hpre.device)
+            self.anchor_buf[slot.view(bsz, W)[:, 0]] = hpre.reshape(bsz, W, -1)[ar, j]
+        elif final_pos is not None:
+            # prefill (incl. chunks): the anchor is each request's last row.
+            sel = positions == final_pos.to(torch.int64)
+            idx = torch.where(sel, slot, torch.full_like(slot, self._anchor_dummy_row))
+            self.anchor_buf[idx] = hpre
+        else:
+            self._warn_once("nopos", "WeLM dspark: injection without commit_lens/final_pos")
+
+    def write_projected_context_kv(self, **kw):
+        raise NotImplementedError("WeLM dspark draft does not support PP projected context")
+
+    # ---- block forward --------------------------------------------------- #
+    def _bonus_input(self, bonus_ids, rows, pos0, base):
+        """OE-blended model input of the bonus token, as the target would build
+        it: predecessors come from the on-device n-gram ring that the target's
+        prefill/verify forwards keep up to date."""
+        from sglang.srt.managers.schedule_batch import NGramInputIds
+        from sglang.srt.models.welmv4 import _welm_read_ring
+
+        tm = self._target_model.model
+        if len(getattr(tm, "oe_grams", [])) == 0:
+            return base
+        grams = _welm_read_ring(self._ngram_ring, rows.to(torch.int64), pos0.to(torch.int64))
+        fb = SimpleNamespace(n_gram_input_ids=NGramInputIds(input_ids_grams=grams))
+        return tm._compute_oe_embedding(bonus_ids, fb, base)
+
+    def _gather_ctx(self, layer_id, rows, anchor):
+        pool = self._pool()
+        W = self.swa
+        cp = anchor.unsqueeze(1) - (W - 1) + torch.arange(W, device=anchor.device)
+        valid = cp >= 0
+        cp = cp.clamp(0, self._req_to_token.shape[1] - 1)
+        locs = self._req_to_token[rows.to(torch.int64).unsqueeze(1), cp].to(torch.int64)
+        ps = int(pool.page_size)
+        pg, off = locs // ps, locs % ps
+        kb = pool.k_buffer[layer_id - pool.start_layer]  # [pages, H, ps, D]
+        vb = pool.v_buffer[layer_id - pool.start_layer]  # [pages, H, D, ps]
+        return kb[pg, :, off, :], vb[pg, :, :, off], valid
+
+    @torch.no_grad()
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor] = None,
+        get_embedding: bool = False,
+        pp_proxy_tensors=None,
+    ) -> LogitsProcessorOutput:
+        K = self.block_size
+        T = positions.shape[0]
+        if T == 0:
+            return LogitsProcessorOutput(next_token_logits=None, hidden_states=positions.new_empty((0, int(self.config.hidden_size)), dtype=self.fc.weight.dtype))
+        if T % K:
+            raise RuntimeError(f"WeLM dspark: {T} block tokens not a multiple of K={K}")
+        bs = T // K
+        if input_embeds is None:
+            input_embeds = self.forward_embed(input_ids)
+        H = input_embeds.shape[-1]
+        emb = input_embeds.view(bs, K, H)
+        rows = forward_batch.req_pool_indices[:bs]
+        pos2 = positions.view(bs, K)
+        pos0 = pos2[:, 0]
+        bonus = input_ids.view(bs, K)[:, 0]
+
+        e_bonus = self._bonus_input(bonus, rows, pos0, emb[:, 0]).to(self.fc.weight.dtype)
+        h_anchor = self.anchor_buf[rows.to(torch.int64)]
+        z = self.eh_proj(torch.cat((self.e_norm(e_bonus.contiguous()), self.h_norm(h_anchor)), -1))
+        u = torch.cat((z.unsqueeze(1).to(emb.dtype), emb[:, 1:]), 1).reshape(T, H)
+
+        anchor = pos0.to(torch.int64) - 1
+        for i, layer in enumerate(self.layers):
+            attn = layer.self_attn
+            k_ctx, v_ctx, valid = self._gather_ctx(attn.attn.layer_id, rows, anchor)
+            u = u + attn(layer.input_layernorm(u), positions, k_ctx, v_ctx, valid, bs, K)
+            u = u + layer.mlp(layer.post_attention_layernorm(u))
+        out = self.norm(u)
+        _dump(
+            "block", input_ids=input_ids, positions=positions, rows=rows,
+            e_bonus=e_bonus, h_anchor=h_anchor, hidden=out,
+        )
+        return LogitsProcessorOutput(next_token_logits=None, hidden_states=out)
+
+    # ---- weights --------------------------------------------------------- #
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        stacked = [
+            ("qkv_proj", "q_proj", "q"),
+            ("qkv_proj", "k_proj", "k"),
+            ("qkv_proj", "v_proj", "v"),
+            ("gate_up_proj", "gate_proj", 0),
+            ("gate_up_proj", "up_proj", 1),
+        ]
+        params = dict(self.named_parameters())
+        loaded = set()
+        for name, w in weights:
+            for pname, wname, shard in stacked:
+                if f".{wname}." in name:
+                    target = name.replace(wname, pname)
+                    p = params[target]
+                    p.weight_loader(p, w, shard)
+                    loaded.add(target)
+                    break
+            else:
+                if name not in params:
+                    raise ValueError(f"WeLM dspark: unexpected weight {name!r}")
+                p = params[name]
+                getattr(p, "weight_loader", default_weight_loader)(p, w)
+                loaded.add(name)
+        missing = {
+            n for n in params
+            if not n.startswith(("markov_head.", "confidence_head.")) and n not in loaded
+        }
+        if missing:
+            raise ValueError(f"WeLM dspark: checkpoint is missing {sorted(missing)}")
+
+
+class WelmDSparkDraftModel(DSparkDraftMixin, WelmDSparkBackbone):
+    # DSparkDraftMixin precedes the backbone in the MRO and carries generic
+    # DFlash KV writers; the WeLM layout (6 features, anchor/state slots,
+    # sink/o_norm attention) must win.
+    write_target_hidden_kv = WelmDSparkBackbone.write_target_hidden_kv
+    write_projected_context_kv = WelmDSparkBackbone.write_projected_context_kv
+
+    def prune_to_ctx_kv_injection(self) -> None:
+        self.markov_head = None
+        self.confidence_head = None
+
+
+EntryClass = [WelmDSparkDraftModel]

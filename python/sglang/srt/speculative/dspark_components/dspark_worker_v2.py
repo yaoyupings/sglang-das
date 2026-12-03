@@ -499,6 +499,15 @@ class DSparkWorkerV2(BaseSpecWorker):
 
                 initialize_dspark_sparse_attn_ops()
             self._draft_worker.init_attention_backends()
+        # WeLM dspark reads the draft KV pool / req_to_token directly; both
+        # exist only after alloc_memory_pool and must be bound before capture.
+        if hasattr(self.draft_model, "welm_attach_runtime"):
+            self.draft_model.welm_attach_runtime(
+                target_model=self.target_worker.model_runner.model,
+                draft_pool=self.draft_model_runner.token_to_kv_pool,
+                req_to_token=self.model_runner.req_to_token_pool.req_to_token,
+            )
+            self.draft_model._pool()
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(
@@ -730,13 +739,20 @@ class DSparkWorkerV2(BaseSpecWorker):
             int(sum(batch.extend_lens)),
         )
         state_slot = final_pos = None
-        if is_unified_kv_triton():
+        if is_unified_kv_triton() or getattr(
+            self.draft_model, "welm_wants_state_slot", False
+        ):
             repeats = ctx_lens.to(torch.int64)
+            n_rows = int(sum(batch.extend_lens))
             state_slot = torch.repeat_interleave(
-                batch.req_pool_indices.to(device=device, dtype=torch.int64), repeats
+                batch.req_pool_indices.to(device=device, dtype=torch.int64),
+                repeats,
+                output_size=n_rows,
             )
             final_pos = torch.repeat_interleave(
-                (draft_seq_lens + ctx_lens - 1).to(torch.int64), repeats
+                (draft_seq_lens + ctx_lens - 1).to(torch.int64),
+                repeats,
+                output_size=n_rows,
             )
         if self._use_full_projection_prefill:
             if not has_local_target_hidden or output_pp_proxy_tensors is not None:

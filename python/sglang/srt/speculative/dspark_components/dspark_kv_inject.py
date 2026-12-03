@@ -96,6 +96,9 @@ class TargetHiddenKvInjector:
             )
             return self._record_cuda_event(device)
 
+        extra = {}
+        if getattr(self.draft_model, "welm_wants_state_slot", False):
+            extra = dict(state_slot=state_slot, final_pos=final_pos)
         with torch.inference_mode():
             self.draft_model.write_target_hidden_kv(
                 target_hidden=target_hidden,
@@ -104,6 +107,7 @@ class TargetHiddenKvInjector:
                 cache_loc=cache_loc,
                 cache_loc_2d=cache_loc_2d,
                 commit_lens=commit_lens,
+                **extra,
             )
         return self._record_cuda_event(device)
 
