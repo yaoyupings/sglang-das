@@ -39,6 +39,8 @@ from typing import Iterable, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from torch import nn
 
 from sglang.srt.layers.activation import SiluAndMul
@@ -137,6 +139,140 @@ def welm_dspark_apply_tail_rope(
     return torch.cat((head, rot), -1)
 
 
+# --------------------------------------------------------------------------- #
+# Fused block attention.  The eager version below is ~60 tiny launches per
+# layer (cat / float / permute / masked_fill / amax / exp / sum / div / two
+# matmuls), 1.5 ms of the 3.5 ms draft step, all of it launch overhead: the
+# real work is 24 query rows x 516 keys x 256 dims.  This kernel does the whole
+# thing in one launch per layer, flash-style over the context window.
+# --------------------------------------------------------------------------- #
+_DSPARK_FUSED_ATTN = os.environ.get("WELM_DSPARK_FUSED_ATTN", "1") != "0"
+_LOG2E = 1.4426950408889634
+
+
+@triton.jit
+def _welm_dspark_block_attn_fused(
+    Q, KC, VC, KB, VB, VALID, SINK, OUT,
+    sqb, sqk, sqh,
+    skcb, skcs, skch,
+    svcb, svcs, svch,
+    skbb, skbk, skbh,
+    svbb, svbk, svbh,
+    svb,
+    sob, sok, soh,
+    SCALE,
+    W: tl.constexpr, K: tl.constexpr, D: tl.constexpr,
+    NH: tl.constexpr, NKV: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_S: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """out[b, k, kvh*REP + r, :] = softmax([ctx ; block] + sink) @ [v_ctx ; v_blk].
+
+    Rows are query slots: row m -> (r = m // K, k = m % K), head = kvh*REP + r.
+    The sink logit only enters the denominator, so it seeds (m, l) = (sink, 1)
+    exactly as welm_dspark_block_attention folds it in.
+    """
+    REP: tl.constexpr = NH // NKV
+    pid = tl.program_id(0)
+    b = pid // NKV
+    kvh = pid % NKV
+    rows = REP * K
+    m = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    mmask = m < rows
+    r = m // K
+    kk = m % K
+    head = kvh * REP + r
+    d = tl.arange(0, D)
+
+    q = tl.load(
+        Q + b * sqb + kk[:, None] * sqk + head[:, None] * sqh + d[None, :],
+        mask=mmask[:, None], other=0.0,
+    )  # [BLOCK_M, D] bf16
+    sink = tl.load(SINK + head, mask=mmask, other=0.0).to(tl.float32)
+    m_i = sink
+    l_i = tl.full((BLOCK_M,), 1.0, tl.float32)
+    acc = tl.zeros((BLOCK_M, D), tl.float32)
+    s2 = SCALE * 1.4426950408889634
+
+    for s0 in range(0, W, BLOCK_S):
+        keys = s0 + tl.arange(0, BLOCK_S)
+        kmask = keys < W
+        ok = tl.load(VALID + b * svb + keys, mask=kmask, other=0)
+        kt = tl.load(
+            KC + b * skcb + keys[:, None] * skcs + kvh * skch + d[None, :],
+            mask=kmask[:, None], other=0.0,
+        )
+        s = tl.dot(q, tl.trans(kt)) * s2
+        s = tl.where((ok != 0)[None, :] & kmask[None, :], s, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        alpha = tl.exp2(m_i - m_new)
+        p = tl.exp2(s - m_new[:, None])
+        l_i = l_i * alpha + tl.sum(p, 1)
+        vv = tl.load(
+            VC + b * svcb + keys[:, None] * svcs + kvh * svch + d[None, :],
+            mask=kmask[:, None], other=0.0,
+        )
+        # p in bf16 would cost ~0.2% of the output; a hi/lo pair keeps the PV
+        # product at fp32 accuracy for the price of one more tiny mmac.
+        p_hi = p.to(tl.bfloat16)
+        p_lo = (p - p_hi.to(tl.float32)).to(tl.bfloat16)
+        acc = acc * alpha[:, None] + tl.dot(p_hi, vv) + tl.dot(p_lo, vv)
+        m_i = m_new
+
+    kb = tl.arange(0, BLOCK_K)
+    kbmask = kb < K
+    kbt = tl.load(
+        KB + b * skbb + kb[:, None] * skbk + kvh * skbh + d[None, :],
+        mask=kbmask[:, None], other=0.0,
+    )
+    s = tl.dot(q, tl.trans(kbt)) * s2
+    s = tl.where(kbmask[None, :], s, float("-inf"))
+    m_new = tl.maximum(m_i, tl.max(s, 1))
+    alpha = tl.exp2(m_i - m_new)
+    p = tl.exp2(s - m_new[:, None])
+    l_i = l_i * alpha + tl.sum(p, 1)
+    vvt = tl.load(
+        VB + b * svbb + kb[:, None] * svbk + kvh * svbh + d[None, :],
+        mask=kbmask[:, None], other=0.0,
+    )
+    p_hi = p.to(tl.bfloat16)
+    p_lo = (p - p_hi.to(tl.float32)).to(tl.bfloat16)
+    acc = acc * alpha[:, None] + tl.dot(p_hi, vvt) + tl.dot(p_lo, vvt)
+
+    out = acc / l_i[:, None]
+    tl.store(
+        OUT + b * sob + kk[:, None] * sok + head[:, None] * soh + d[None, :],
+        out.to(OUT.dtype.element_ty), mask=mmask[:, None],
+    )
+
+
+def _welm_dspark_block_attention_fused(q, k_blk, v_blk, k_ctx, v_ctx, ctx_valid, sink, scale):
+    bs, K, nh, d = q.shape
+    nkv = k_blk.shape[2]
+    W = k_ctx.shape[1]
+    rows = (nh // nkv) * K
+    block_m = 32 if rows <= 32 else 16
+    wk = max(16, triton.next_power_of_2(K))
+    block_s = int(os.environ.get("WELM_DSPARK_ATTN_BLOCK_S", "32"))
+    stages = int(os.environ.get("WELM_DSPARK_ATTN_STAGES", "1"))
+    out = torch.empty((bs, K, nh, d), dtype=q.dtype, device=q.device)
+    grid = (bs * nkv, triton.cdiv(rows, block_m))
+    _welm_dspark_block_attn_fused[grid](
+        q, k_ctx, v_ctx, k_blk, v_blk, ctx_valid.view(torch.uint8), sink, out,
+        q.stride(0), q.stride(1), q.stride(2),
+        k_ctx.stride(0), k_ctx.stride(1), k_ctx.stride(2),
+        v_ctx.stride(0), v_ctx.stride(1), v_ctx.stride(2),
+        k_blk.stride(0), k_blk.stride(1), k_blk.stride(2),
+        v_blk.stride(0), v_blk.stride(1), v_blk.stride(2),
+        ctx_valid.stride(0),
+        out.stride(0), out.stride(1), out.stride(2),
+        scale,
+        W=W, K=K, D=d, NH=nh, NKV=nkv,
+        BLOCK_M=block_m, BLOCK_S=block_s, BLOCK_K=wk,
+        num_warps=4, num_stages=stages,
+    )
+    return out.view(bs, K, nh * d)
+
+
 def welm_dspark_block_attention(
     q: torch.Tensor,  # [bs, K, nh, d]
     k_blk: torch.Tensor,  # [bs, K, nkv, d]
@@ -151,6 +287,10 @@ def welm_dspark_block_attention(
     with a per-head sink logit in the denominator.  Returns [bs, K, nh*d]."""
     bs, K, nh, d = q.shape
     nkv = k_blk.shape[2]
+    if _DSPARK_FUSED_ATTN and q.dtype == torch.bfloat16 and d >= 16:
+        return _welm_dspark_block_attention_fused(
+            q, k_blk, v_blk, k_ctx, v_ctx, ctx_valid, sink, scale
+        )
     rep = nh // nkv
     k = torch.cat((k_ctx, k_blk), 1).float()  # [bs, S, nkv, d]
     v = torch.cat((v_ctx, v_blk), 1).float()
@@ -633,6 +773,24 @@ class WelmDSparkDraftModel(DSparkDraftMixin, WelmDSparkBackbone):
         self.markov_head = None
         self.confidence_head = None
 
+    def _warmup_fused_block_attn(self) -> None:
+        """Compile the fused block-attention kernel before graph capture."""
+        if not _DSPARK_FUSED_ATTN or not self.layers:
+            return
+        try:
+            attn = self.layers[0].self_attn
+            nh, nkv, d = attn.num_heads, attn.num_kv_heads, attn.head_dim
+            K, W = int(self.block_size), int(self.swa)
+            dev = self.fc.weight.device
+            q = torch.zeros(1, K, nh, d, dtype=torch.bfloat16, device=dev)
+            kb = torch.zeros(1, K, nkv, d, dtype=torch.bfloat16, device=dev)
+            kc = torch.zeros(1, W, nkv, d, dtype=torch.bfloat16, device=dev)
+            valid = torch.ones(1, W, dtype=torch.bool, device=dev)
+            sink = torch.zeros(nh, dtype=torch.bfloat16, device=dev)
+            _welm_dspark_block_attention_fused(q, kb, kb, kc, kc, valid, sink, 0.05)
+        except Exception as exc:  # never block startup on a warmup
+            logger.warning("WeLM dspark: fused block-attn warmup failed: %s", exc)
+
     def warmup_dspark_projections(self) -> None:
         """Compile the weight-streaming tiles of the two draft projections.
 
@@ -647,6 +805,7 @@ class WelmDSparkDraftModel(DSparkDraftMixin, WelmDSparkBackbone):
             return
         if not _welm_skinny_proj_on():
             return
+        self._warmup_fused_block_attn()
         w2 = getattr(getattr(self, "markov_head", None), "markov_w2", None)
         w = getattr(w2, "weight", None)
         if w is not None and _MARKOV_W2_CFGS:

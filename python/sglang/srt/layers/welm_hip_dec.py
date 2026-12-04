@@ -105,7 +105,10 @@ def hip_prefix(q, k_cache, v_cache, block_table, seqused_k, cu_seqlens_q, max_se
     bs = cu_seqlens_q.shape[0] - 1
     row_tiles = triton.cdiv(max_seqlen_q * G, 64)
     if num_splits is None:  # B4 x 256q L8000: ns1 2.3 ms vs ns32 3.1 ms; small grids want a few splits
-        num_splits = min(32, triton.next_power_of_2(triton.cdiv(128, bs * KVH * row_tiles)))  # reduce aranges it
+        # Verify (n_q*G = 24 rows): measured optimum is ns32 at bs 4-8 and ns16
+        # from bs 12 up; 192 targets that (128 gave 16 at bs 8 and 8 at bs 16,
+        # both ~8% slower).  Reduce aranges NUM_SPLITS, so keep it a power of 2.
+        num_splits = min(32, triton.next_power_of_2(triton.cdiv(192, bs * KVH * row_tiles)))
     mid_o = torch.empty((total_q, H, num_splits, D), dtype=torch.float32, device=q.device)
     mid_lse = torch.empty((total_q, H, num_splits), dtype=torch.float32, device=q.device)
     if out is None:
