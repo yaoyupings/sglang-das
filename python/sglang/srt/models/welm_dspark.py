@@ -633,5 +633,27 @@ class WelmDSparkDraftModel(DSparkDraftMixin, WelmDSparkBackbone):
         self.markov_head = None
         self.confidence_head = None
 
+    def warmup_dspark_projections(self) -> None:
+        """Compile the weight-streaming tiles of the two draft projections.
+
+        Both run inside the decode CUDA graph, and Triton JIT is not safe
+        during capture, so every band has to be built here (called from
+        DSparkWorkerV2.init_attention_backends, after attach, before capture).
+        """
+        try:
+            from sglang.srt.layers.welmv4_fast_op import warmup_skinny_gemm
+            from sglang.srt.models.dspark import _MARKOV_W2_CFGS, _welm_skinny_proj_on
+        except Exception:
+            return
+        if not _welm_skinny_proj_on():
+            return
+        w2 = getattr(getattr(self, "markov_head", None), "markov_w2", None)
+        w = getattr(w2, "weight", None)
+        if w is not None and _MARKOV_W2_CFGS:
+            warmup_skinny_gemm(w, _MARKOV_W2_CFGS)
+        lm_w = getattr(getattr(self, "lm_head", None), "weight", None)
+        if lm_w is not None and lm_w.dtype == torch.bfloat16:
+            warmup_skinny_gemm(lm_w)
+
 
 EntryClass = [WelmDSparkDraftModel]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from copy import copy
 from typing import Callable, Iterable, Optional, Tuple
 
@@ -34,6 +35,24 @@ def gather_and_crop_vocab(
     return full_logits[..., : int(lm_head.org_vocab_size)]
 
 
+def _welm_skinny_proj_on() -> bool:
+    return os.environ.get("WELM_DSPARK_SKINNY_PROJECTIONS", "1") != "0"
+
+
+# Markov head w2 is [vocab, rank]: 155648 x 256 = 79.7 MB read per draft step
+# per rank, and run_markov_block calls it once per block slot.  nn.Linear
+# streams it at ~15 GB/s (5.3 ms at bs=16, ~20x the whole MoE cost of a step),
+# because the vendor GEMM picks a tile for K=256 that is not memory shaped.
+# These bands stream the weight instead (tuned 2026-12-04, bench/tune_markov.py).
+_MARKOV_W2_CFGS = [
+    (16, 16, 64, 128, 2),     # 1.46 TB/s, flat over M=1..16
+    (32, 32, 64, 128, 2),     # 1.21 TB/s
+    (64, 64, 128, 64, 8),     # 0.97 TB/s
+    (128, 128, 128, 64, 4),   # 0.70 TB/s
+    (1 << 30, 128, 128, 64, 4),
+]
+
+
 def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
     """Project draft hidden states through the target head; a quantized head
     stores `weight` packed, so it needs its own kernel instead of a matmul."""
@@ -41,7 +60,15 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
     if should_apply_lm_head_quant_method(lm_head, quant_method):
         return quant_method.apply(lm_head, hidden, None)
     weight = lm_head.weight
-    return torch.matmul(hidden.to(weight.dtype), weight.T)
+    x = hidden.to(weight.dtype)
+    if _welm_skinny_proj_on():
+        from sglang.srt.layers.welmv4_fast_op import skinny_gemm, skinny_gemm_supported
+
+        shape = x.shape
+        x2 = x.reshape(-1, shape[-1])
+        if x2.dtype == torch.bfloat16 and skinny_gemm_supported(x2, weight):
+            return skinny_gemm(x2, weight).view(*shape[:-1], weight.shape[0])
+    return torch.matmul(x, weight.T)
 
 
 def run_markov_block(
@@ -96,8 +123,24 @@ class VanillaMarkov(nn.Module):
     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.markov_w1(token_ids.long())
 
+    def _markov_up(self, latent_states: torch.Tensor) -> torch.Tensor:
+        """markov_w2 with a weight-streaming kernel for decode-sized token counts."""
+        if (
+            not _welm_skinny_proj_on()
+            or not _MARKOV_W2_CFGS
+            or latent_states.dim() != 2
+        ):
+            return self.markov_w2(latent_states)
+        from sglang.srt.layers.welmv4_fast_op import skinny_gemm, skinny_gemm_supported
+
+        w = self.markov_w2.weight
+        x = latent_states.to(w.dtype)
+        if skinny_gemm_supported(x, w, _MARKOV_W2_CFGS):
+            return skinny_gemm(x, w, _MARKOV_W2_CFGS)
+        return self.markov_w2(latent_states)
+
     def project_bias(self, latent_states: torch.Tensor) -> torch.Tensor:
-        bias = self.markov_w2(latent_states)
+        bias = self._markov_up(latent_states)
         if self.draft_token_ids is None:
             return bias
         # Previous tokens and verification use target IDs. Expand only the

@@ -508,6 +508,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                 req_to_token=self.model_runner.req_to_token_pool.req_to_token,
             )
             self.draft_model._pool()
+            # The draft's two vocab-sized projections run weight-streaming
+            # tiles inside the decode graph; compile them before capture.
+            warmup = getattr(self.draft_model, "warmup_dspark_projections", None)
+            if warmup is not None:
+                warmup()
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(

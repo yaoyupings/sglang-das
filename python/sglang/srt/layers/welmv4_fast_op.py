@@ -742,8 +742,8 @@ def register_skinny_cfg(n: int, k: int, table):
     _SKINNY_CFGS[(n, k)] = sorted(table)
 
 
-def skinny_gemm_supported(x: torch.Tensor, w: torch.Tensor) -> bool:
-    tbl = _SKINNY_CFGS.get((w.shape[0], w.shape[1]))
+def skinny_gemm_supported(x: torch.Tensor, w: torch.Tensor, table=None) -> bool:
+    tbl = table if table is not None else _SKINNY_CFGS.get((w.shape[0], w.shape[1]))
     return (
         tbl is not None
         and x.dim() == 2
@@ -755,10 +755,10 @@ def skinny_gemm_supported(x: torch.Tensor, w: torch.Tensor) -> bool:
     )
 
 
-def skinny_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+def skinny_gemm(x: torch.Tensor, w: torch.Tensor, table=None) -> torch.Tensor:
     M, K = x.shape
     N = w.shape[0]
-    for max_m, bm, bn, bk, nw in _SKINNY_CFGS[(N, K)]:
+    for max_m, bm, bn, bk, nw in (table if table is not None else _SKINNY_CFGS[(N, K)]):
         if M <= max_m:
             break
     y = torch.empty((M, N), device=x.device, dtype=x.dtype)
@@ -814,16 +814,16 @@ if os.environ.get("WELM_SKINNY_TP2_DEC", "0") == "1":
 register_skinny_cfg(2054, 2048, [(1, 16, 16, 256, 1), (16, 16, 16, 512, 1)])
 
 
-def warmup_skinny_gemm(w: torch.Tensor) -> None:
+def warmup_skinny_gemm(w: torch.Tensor, table=None) -> None:
     """JIT-compile every config registered for w's shape (avoids first-request stalls)."""
-    tbl = _SKINNY_CFGS.get((w.shape[0], w.shape[1]))
+    tbl = table if table is not None else _SKINNY_CFGS.get((w.shape[0], w.shape[1]))
     if tbl is None or w.dtype != torch.bfloat16 or w.device.type != "cuda":
         return
     prev = 0
     for max_m, *_ in tbl:
         m = min(max_m, max(prev + 1, 1), 4096)
         x = torch.zeros((m, w.shape[1]), dtype=w.dtype, device=w.device)
-        skinny_gemm(x, w)
+        skinny_gemm(x, w, table)
         prev = max_m
     torch.cuda.synchronize()
 
