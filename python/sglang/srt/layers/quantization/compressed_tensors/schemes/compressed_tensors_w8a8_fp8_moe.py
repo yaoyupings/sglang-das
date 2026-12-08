@@ -536,6 +536,18 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 # misaligns each weight row from its scale and corrupts the
                 # routed expert output.
                 setattr(layer, "_hcu_aiter_fp8_noshuffle", True)
+            elif _is_hcu:
+                # Leave the checkpoint (canonical) layout untouched on HCU.
+                # The resolved solution for FP8 channelwise here is MOE_C
+                # (ASM has no table row), and the AITER legacy runner already
+                # performs the matching one-time in-place shuffle via
+                # ``aiter_moe_shfl_weight`` during eager warmup, before CUDA
+                # Graph capture.  Pre-shuffling here with the ASM (16, 16)
+                # layout made that a *second*, incompatible permutation on
+                # top of it, which corrupted the routed expert output.
+                # FP8 needs no scale shuffle (moe_c ``need_shuffle_scale`` is
+                # False), so the per-channel w13_weight_scale stays canonical.
+                setattr(layer, "_hcu_aiter_fp8_runner_shuffle", True)
             else:
                 # Keep this import lazy: explicit AITER MoE should not require the
                 # broad SGLANG_USE_AITER import surface during module import.

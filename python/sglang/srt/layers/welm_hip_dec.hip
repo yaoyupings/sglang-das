@@ -837,6 +837,151 @@ __global__ __launch_bounds__(256) void welm_pfx_fp8mm_partial(
         l_tot > 0.f ? m_i * 0.6931471805599453f + logf(l_tot) : -INFINITY;
 }
 
+__global__ __launch_bounds__(256) void welm_pfx_fp8mm_partial_v2(
+    const uint16_t* __restrict__ Q, const uint8_t* __restrict__ K, const uint8_t* __restrict__ V,
+    const int* __restrict__ BT, const int* __restrict__ SEQK, const int* __restrict__ CUQ,
+    float* __restrict__ MID_O, float* __restrict__ MID_LSE, float qscale,
+    long sqt, long sqh, long skb, long skh, long skp, long svb, long svh, long svd, long sbt,
+    long smot, long smoh, long smos, long smlt, long smlh, int KVH, int G, int NS) {
+  __shared__ uint2 s_qh[8][64], s_ql[8][64];  // q hi/lo: same lane writes and reads, no barrier
+  const int w = threadIdx.x >> 6, l = threadIdx.x & 63, c = l & 15, g = l >> 4;
+  const int b = blockIdx.x / KVH, kvh = blockIdx.x % KVH, split = blockIdx.z;
+  const int q_start = CUQ[b], n_q = CUQ[b + 1] - q_start;
+  const int rows = n_q * G;
+  const int r0 = blockIdx.y * 64 + w * 16;
+  if (r0 >= rows) return;
+  const int kv_len = SEQK[b], prefix = kv_len - n_q;
+  const int split_len = ((kv_len + NS - 1) / NS + PAGE - 1) / PAGE * PAGE;
+  const int lo = split * split_len;
+  const int hi = min(lo + split_len, kv_len);
+  const int r = r0 + c;
+  const bool rv = r < rows;
+  const int tok = rv ? r / G : 0, head = kvh * G + (rv ? r % G : 0);
+  const int q_pos = prefix + tok;
+  // rows r0..r0+15 see keys < min(hi, max q_pos + 1)
+  const int r_last = min(r0 + 15, rows - 1);
+  const int hi_w = min(hi, prefix + r_last / G + 1);
+
+  float qsc;
+  {
+    float qf[64];
+    const uint16_t* qp = Q + (long)(q_start + tok) * sqt + (long)head * sqh;
+    float amax = 0.f;
+    for (int j = 0; j < 4; j++) {
+      uint4 raw[2];
+      if (rv) {
+        const uint4* p = reinterpret_cast<const uint4*>(qp + 64 * j + 16 * g);
+        raw[0] = p[0]; raw[1] = p[1];
+      } else {
+        raw[0] = raw[1] = make_uint4(0, 0, 0, 0);
+      }
+      const uint16_t* e = reinterpret_cast<const uint16_t*>(raw);
+      for (int t = 0; t < 16; t++) { qf[16 * j + t] = bf16_to_f(e[t]); amax = fmaxf(amax, fabsf(qf[16 * j + t])); }
+    }
+    amax = fmaxf(amax, shfl_xor(amax, 16));
+    amax = fmaxf(amax, shfl_xor(amax, 32));
+    const float inv = amax > 0.f ? 448.f / amax : 0.f;
+    qsc = (amax > 0.f ? amax / 448.f : 0.f) * qscale;
+    for (int kk = 0; kk < 8; kk++) {
+      uint32_t h0 = 0, h1 = 0, l0 = 0, l1 = 0;
+      const float* x = qf + 8 * kk;
+      split2(x[0] * inv, x[1] * inv, h0, l0, 0); split2(x[2] * inv, x[3] * inv, h0, l0, 1);
+      split2(x[4] * inv, x[5] * inv, h1, l1, 0); split2(x[6] * inv, x[7] * inv, h1, l1, 1);
+      s_qh[kk][l] = make_uint2(h0, h1); s_ql[kk][l] = make_uint2(l0, l1);
+    }
+  }
+
+  f4 acc[16];
+  for (int nn = 0; nn < 16; nn++) acc[nn] = f4{0.f, 0.f, 0.f, 0.f};
+  float m_i = -INFINITY, l_lane = 0.f;
+  const int lim = min(hi, q_pos + 1);  // this row's keys: [lo, lim)
+
+  const int* bt = BT + (long)b * sbt;
+  for (int pg = lo / PAGE; pg * PAGE < hi_w; pg++) {
+    const long page = bt[pg];
+    const uint8_t* kp = K + page * skb + (long)kvh * skh;
+    const uint8_t* vp = V + page * svb + (long)kvh * svh;
+    uint4 kr[4][4], vr[16];
+    for (int s = 0; s < 4; s++) {
+      const int t = 16 * (c >> 2) + 4 * s + (c & 3);
+      const uint4* p = reinterpret_cast<const uint4*>(kp + (long)t * skp + 16 * g);
+      for (int j = 0; j < 4; j++) kr[s][j] = p[4 * j];
+    }
+    for (int nn = 0; nn < 16; nn++)
+      vr[nn] = *reinterpret_cast<const uint4*>(vp + (long)(c + 16 * nn) * svd + 16 * g);
+    f4 S[4];
+    for (int s = 0; s < 4; s++) S[s] = f4{0.f, 0.f, 0.f, 0.f};
+    for (int j = 0; j < 4; j++)
+      for (int h = 0; h < 2; h++)
+        for (int s = 0; s < 4; s++) {
+          const c8 kb = reinterpret_cast<const c8*>(&kr[s][j])[h];
+          const uint2 qhh = s_qh[2 * j + h][l], qll = s_ql[2 * j + h][l];
+          S[s] = mm8(*reinterpret_cast<const c8*>(&qhh), kb, S[s]);
+          S[s] = mm8(*reinterpret_cast<const c8*>(&qll), kb, S[s]);
+        }
+    const int base = pg * PAGE + 16 * g;
+    float mx = -INFINITY;
+    for (int s = 0; s < 4; s++)
+      for (int i = 0; i < 4; i++) {
+        const int t = base + 4 * s + i;
+        S[s][i] = (t >= lim) ? -INFINITY : S[s][i] * qsc;
+        mx = fmaxf(mx, S[s][i]);
+      }
+    mx = fmaxf(mx, shfl_xor(mx, 16));
+    mx = fmaxf(mx, shfl_xor(mx, 32));
+    const float m_new = fmaxf(m_i, mx);
+    const float m_safe = m_new == -INFINITY ? 0.f : m_new;
+    const float alpha = exp2f(m_i - m_safe);
+    m_i = m_new;
+    c8 ph[2], pl[2];
+    float ls = 0.f;
+    for (int h = 0; h < 2; h++) {
+      uint32_t h0 = 0, h1 = 0, l0 = 0, l1 = 0;
+      float p[8];
+      for (int u = 0; u < 2; u++)
+        for (int i = 0; i < 4; i++) { p[4 * u + i] = exp2f(S[2 * h + u][i] - m_safe); ls += p[4 * u + i]; }
+      split2(p[0] * 256.f, p[1] * 256.f, h0, l0, 0); split2(p[2] * 256.f, p[3] * 256.f, h0, l0, 1);
+      split2(p[4] * 256.f, p[5] * 256.f, h1, l1, 0); split2(p[6] * 256.f, p[7] * 256.f, h1, l1, 1);
+      uint2 hh = make_uint2(h0, h1), ll = make_uint2(l0, l1);
+      ph[h] = *reinterpret_cast<c8*>(&hh); pl[h] = *reinterpret_cast<c8*>(&ll);
+    }
+    l_lane = l_lane * alpha + ls;
+    for (int nn = 0; nn < 16; nn++) {
+      f4 a = acc[nn] * alpha;
+      for (int h = 0; h < 2; h++) {
+        const c8 vb = reinterpret_cast<const c8*>(&vr[nn])[h];
+        a = mm8(ph[h], vb, a);
+        a = mm8(pl[h], vb, a);
+      }
+      acc[nn] = a;
+    }
+  }
+  float l_tot = l_lane + shfl_xor(l_lane, 16);
+  l_tot += shfl_xor(l_tot, 32);
+  if (!rv) return;
+  const float inv = l_tot > 0.f ? 1.f / (256.f * l_tot) : 0.f;
+  float* mo = MID_O + (long)(q_start + tok) * smot + (long)head * smoh + (long)split * smos;
+  for (int nn = 0; nn < 16; nn++)
+    *reinterpret_cast<float4*>(mo + 4 * g + 16 * nn) =
+        make_float4(acc[nn][0] * inv, acc[nn][1] * inv, acc[nn][2] * inv, acc[nn][3] * inv);
+  if (g == 0)
+    MID_LSE[(long)(q_start + tok) * smlt + (long)head * smlh + split] =
+        l_tot > 0.f ? m_i * 0.6931471805599453f + logf(l_tot) : -INFINITY;
+}
+
+extern "C" int welm_pfx_partial_launch_v2(
+    int bkv, int row_tiles, int ns, const void* Q, const void* K, const void* V, const void* BT,
+    const void* SEQK, const void* CUQ, void* MID_O, void* MID_LSE, float qscale, long sqt, long sqh,
+    long skb, long skh, long skp, long svb, long svh, long svd, long sbt, long smot, long smoh,
+    long smos, long smlt, long smlh, int KVH, int G, hipStream_t st) {
+  if (!welm_has_fp8()) return -2;  // fp8 mmac kernel needs gfx938
+  hipLaunchKernelGGL(welm_pfx_fp8mm_partial_v2, dim3(bkv, row_tiles, ns), dim3(256), 0, st,
+                     (const uint16_t*)Q, (const uint8_t*)K, (const uint8_t*)V, (const int*)BT,
+                     (const int*)SEQK, (const int*)CUQ, (float*)MID_O, (float*)MID_LSE, qscale, sqt, sqh,
+                     skb, skh, skp, svb, svh, svd, sbt, smot, smoh, smos, smlt, smlh, KVH, G, ns);
+  return (int)hipGetLastError();
+}
+
 extern "C" int welm_pfx_partial_launch(
     int bkv, int row_tiles, int ns, const void* Q, const void* K, const void* V, const void* BT,
     const void* SEQK, const void* CUQ, void* MID_O, void* MID_LSE, float qscale, long sqt, long sqh,

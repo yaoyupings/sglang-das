@@ -25,6 +25,8 @@ def _lib():
         _LIB.welm_dec_partial_launch.restype = ctypes.c_int
         _LIB.welm_dec_reduce_launch.restype = ctypes.c_int
         _LIB.welm_pfx_partial_launch.restype = ctypes.c_int
+        if hasattr(_LIB, "welm_pfx_partial_launch_v2"):
+            _LIB.welm_pfx_partial_launch_v2.restype = ctypes.c_int
     return _LIB
 
 
@@ -113,7 +115,9 @@ def hip_prefix(q, k_cache, v_cache, block_table, seqused_k, cu_seqlens_q, max_se
     mid_lse = torch.empty((total_q, H, num_splits), dtype=torch.float32, device=q.device)
     if out is None:
         out = torch.empty_like(q)
-    r = _lib().welm_pfx_partial_launch(
+    _v2 = os.environ.get("WELM_PFX_V2", "1") != "0" and hasattr(_lib(), "welm_pfx_partial_launch_v2")
+    _launch = _lib().welm_pfx_partial_launch_v2 if _v2 else _lib().welm_pfx_partial_launch
+    r = _launch(
         _I(bs * KVH), _I(row_tiles), _I(num_splits), _P(q.data_ptr()), _P(k8.data_ptr()), _P(v8.data_ptr()),
         _P(block_table.data_ptr()), _P(seqused_k.data_ptr()), _P(cu_seqlens_q.data_ptr()),
         _P(mid_o.data_ptr()), _P(mid_lse.data_ptr()), ctypes.c_float(softmax_scale * ks * _LOG2E),
