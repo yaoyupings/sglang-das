@@ -510,6 +510,30 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 max_w13_scales, requires_grad=False
             )
 
+        if (
+            _is_hcu
+            and self.weight_quant.strategy == QuantizationStrategy.CHANNEL
+            and get_moe_a2a_backend().is_deepep()
+        ):
+            # WeLM EP: the DeepEP fp8 paths call
+            # deepgemm.m_grouped_fp8_gemm_nt_masked / _nt with
+            # ``layer.w13_weight_deepgemm``, a packed B layout
+            # ([E, K/64, N/32, 2, 4, 16, 16]) that nothing in this build ever
+            # materialized. Build it once here -- after loading, before CUDA
+            # graph capture -- from the canonical checkpoint layout.
+            from deepgemm import pack_fp8_masked_weight
+
+            with torch.no_grad():
+                layer.w13_weight_deepgemm = torch.nn.Parameter(
+                    pack_fp8_masked_weight(layer.w13_weight.data),
+                    requires_grad=False,
+                )
+                layer.w2_weight_deepgemm = torch.nn.Parameter(
+                    pack_fp8_masked_weight(layer.w2_weight.data),
+                    requires_grad=False,
+                )
+            setattr(layer, "_welm_deepgemm_packed", True)
+
         if _is_hcu and get_moe_a2a_backend().is_megamoe():
             if self.weight_quant.strategy != QuantizationStrategy.CHANNEL:
                 raise RuntimeError(

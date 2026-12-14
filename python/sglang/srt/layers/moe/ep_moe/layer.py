@@ -156,6 +156,14 @@ _use_w4a8_masked_hipc = get_bool_env_var("SGLANG_USE_W4A8_MASKED_HIPC")
 _use_lightop_ep_moe_align = get_bool_env_var("SGLANG_USE_LIGHTOP_EP_MOE_ALIGN", "true")
 _use_lightop_ep_scatter = get_bool_env_var("SGLANG_USE_LIGHTOP_EP_SCATTER", "true")
 _use_lightop_ep_gather = get_bool_env_var("SGLANG_USE_LIGHTOP_EP_GATHER", "true")
+
+
+def _welm_ll_fused_moe_fallback() -> bool:
+    """WeLM: run a plain fused_moe on DeepEP low-latency output instead of the
+    deepgemm masked fp8 kernel (whose packed weight layout this build never
+    produces). Off unless WELM_EP_FUSED_MOE_FALLBACK=1."""
+    return get_bool_env_var("WELM_EP_FUSED_MOE_FALLBACK")
+
 logger = logging.getLogger(__name__)
 _HCU_LL_GRAPH_BRIDGE_BUFFERS: dict[
     tuple[torch.device, tuple[int, ...], torch.dtype], torch.Tensor
@@ -1203,6 +1211,12 @@ class DeepEPMoE(FusedMoE):
                 output = self.forward_groupgemm_w4a8_marlin_masked(dispatch_output)
             elif self.use_w8a8_marlin:
                 output = self.forward_groupgemm_w8a8_marlin_masked(dispatch_output)
+            elif self.use_fp8_w8a8 and _welm_ll_fused_moe_fallback():
+                # WeLM: the deepgemm masked fp8 path needs a packed weight
+                # layout that only exists upstream. When asked, run the
+                # ordinary aiter/lightop fused_moe on the LL dispatch output
+                # instead -- slower, but it exercises a kernel we have tuned.
+                output = self.forward_aiter(dispatch_output)
             elif self.use_fp8_w8a8:
                 output = self.forward_groupgemm_w8a8_fp8_masked(dispatch_output)
             elif self.use_bf16_marlin:
@@ -1596,6 +1610,14 @@ class DeepEPMoE(FusedMoE):
     #
     #     return result.to(down_output.dtype)
 
+    @staticmethod
+    def _welm_scale_2d(scale, n):
+        if scale.dim() == 1:
+            return scale.view(-1, 1)
+        if scale.dim() == 2:
+            return scale
+        return scale
+
     def forward_groupgemm_w8a8_fp8_contiguous(
         self,
         dispatch_output: DeepEPNormalDispatchOutput,
@@ -1617,34 +1639,43 @@ class DeepEPMoE(FusedMoE):
             return hidden_states.bfloat16()
 
         M, K = hidden_states.size()
-        w13_shape = getattr(self, "_dsv4_w13_weight_shape", None)
-        if w13_shape is not None:
-            N = w13_shape[1]
-        else:
-            N = self.w13_weight.size(1)
+        # WeLM: the routed-GEMM output width is the fp8 weight's channel count.
+        # ``_dsv4_w13_weight_shape`` (when a repack path deletes w13_weight) does
+        # not carry it in this build, and under EP ``w13_weight.size(1)`` is not
+        # the output width either -- the per-channel scale is authoritative.
+        N = self.w13_weight_scale.size(1)
+        # WeLM: gfx938's contiguous fp8 grouped GEMM (wasp_pair32) asserts
+        # "packed_weight must be 7D" -- it wants the same packed B layout as the
+        # masked/LL kernel, [E, K/64, N/32, 2, 4, 16, 16], which the quant
+        # scheme now builds via deepgemm.pack_fp8_masked_weight. The scale must
+        # be 2D [E, N]; a flat [E] vector is rejected.
         w13_weight_fp8 = (
-            self.w13_weight_deepgemm,
-            # self.w13_weight,
-            self.w13_weight_scale,
+            getattr(self, "w13_weight_deepgemm", self.w13_weight),
+            self._welm_scale_2d(self.w13_weight_scale, self.w13_weight.size(1)),
         )
 
         w2_weight_fp8 = (
-            self.w2_weight_deepgemm,
-            # self.w2_weight,
-            self.w2_weight_scale,
+            getattr(self, "w2_weight_deepgemm", self.w2_weight),
+            self._welm_scale_2d(self.w2_weight_scale, self.w2_weight.size(1)),
         )
 
         hidden_states_shape = hidden_states.shape
         hidden_states_device = hidden_states.device
+        # WeLM: gfx938's contiguous fp8 GEMM (wasp_pair32) requires the row count
+        # to be a multiple of 256 ("WASP pair32 currently requires M/N divisible
+        # by 256 and K by 128"), while the real token count never is. Allocate
+        # every stage at the padded size and give the tail rows the last real
+        # group id so m_indices stays non-decreasing.
+        padded_tokens = (all_tokens + 255) // 256 * 256
         input_tensor = [
-            torch.empty(
-                (all_tokens, K),
+            torch.zeros(
+                (padded_tokens, K),
                 device=hidden_states.device,
                 dtype=hidden_states.dtype,
             ),
             (
-                torch.empty(
-                    (all_tokens, hidden_states_scale.shape[-1]),
+                torch.zeros(
+                    (padded_tokens, hidden_states_scale.shape[-1]),
                     device=hidden_states.device,
                     dtype=torch.float32,
                 )
@@ -1675,13 +1706,25 @@ class DeepEPMoE(FusedMoE):
             counts_are_aligned=counts_are_aligned,
         )
 
+        if padded_tokens != all_tokens:
+            tail = m_indices[-1].expand(padded_tokens - all_tokens)
+            m_indices = torch.cat([m_indices, tail.to(m_indices.dtype)])
+
         gateup_output_factory = torch.empty if counts_are_aligned else torch.zeros
         gateup_output = gateup_output_factory(
-            (all_tokens, N),
+            (padded_tokens, N),
             device=hidden_states_device,
             dtype=torch.bfloat16,
         )
 
+        if get_bool_env_var("WELM_EP_DEBUG_SHAPES"):
+            print(f"[welm-ep] up in={tuple(input_tensor[0].shape)} {input_tensor[0].dtype} "
+                  f"sc={tuple(input_tensor[1].shape)} {input_tensor[1].dtype} "
+                  f"out={tuple(gateup_output.shape)} {gateup_output.dtype} "
+                  f"w={tuple(w13_weight_fp8[0].shape)} {w13_weight_fp8[0].dtype} "
+                  f"ws={tuple(w13_weight_fp8[1].shape)} {w13_weight_fp8[1].dtype} "
+                  f"m={tuple(m_indices.shape)} {m_indices.dtype} "
+                  f"all={all_tokens} pad={padded_tokens} N={N} K={K}", flush=True)
         m_grouped_fp8_gemm_nt_contiguous(
             input_tensor,
             w13_weight_fp8,
@@ -1705,7 +1748,7 @@ class DeepEPMoE(FusedMoE):
         del gateup_output
 
         down_output = torch.empty(
-            (all_tokens, K),
+            (padded_tokens, K),
             device=hidden_states_device,
             dtype=torch.bfloat16,
         )
@@ -2163,9 +2206,13 @@ class DeepEPMoE(FusedMoE):
         # q_a1_all, q_a1_scale = per_token_quant_int8_triton_opt(hidden_states, masked_m)
         # ---- weights & scales ----
         w13_weight = self.w13_weight
-        w13_scales = self.w13_weight_scale
+        w13_scales = self._welm_scale_2d(
+            self.w13_weight_scale, self.w13_weight_scale.size(1)
+        )
         w2_weight = self.w2_weight
-        w2_scales = self.w2_weight_scale
+        w2_scales = self._welm_scale_2d(
+            self.w2_weight_scale, self.w2_weight_scale.size(1)
+        )
 
         n1 = w13_scales.size(1)
         gateup_output = torch.empty(
@@ -2258,7 +2305,9 @@ class DeepEPMoE(FusedMoE):
         w13_weight = self.w13_weight
         w13_scales = self.w13_weight_scale
         w2_weight = self.w2_weight
-        w2_scales = self.w2_weight_scale
+        w2_scales = self._welm_scale_2d(
+            self.w2_weight_scale, self.w2_weight_scale.size(1)
+        )
 
         n1 = w13_scales.size(1)
         gateup_output = torch.empty(
@@ -2323,11 +2372,22 @@ class DeepEPMoE(FusedMoE):
 
         # ---- weights & scales ----
         # w13_weight = self.w13_weight
-        w13_weight = self.w13_weight_deepgemm
-        w13_scales = self.w13_weight_scale
-        # w2_weight = self.w2_weight
-        w2_weight = self.w2_weight_deepgemm
-        w2_scales = self.w2_weight_scale
+        # WeLM: this build never materializes the *_deepgemm aliases, so the
+        # canonical NT weights ([E, N, K], fp8, per-channel scale) were handed
+        # to deepgemm nowhere and the attribute read raised. deepgemm NT wants
+        # exactly the canonical layout, so fall back to the loaded weights.
+        w13_weight = getattr(self, "w13_weight_deepgemm", None)
+        if w13_weight is None:
+            w13_weight = self.w13_weight
+        w13_scales = self._welm_scale_2d(
+            self.w13_weight_scale, self.w13_weight_scale.size(1)
+        )
+        w2_weight = getattr(self, "w2_weight_deepgemm", None)
+        if w2_weight is None:
+            w2_weight = self.w2_weight
+        w2_scales = self._welm_scale_2d(
+            self.w2_weight_scale, self.w2_weight_scale.size(1)
+        )
 
         n1 = w13_scales.size(1)
         gateup_output = torch.empty(
@@ -2543,7 +2603,9 @@ class DeepEPMoE(FusedMoE):
         w13_weight = self.w13_weight_packed
         w13_scales = self.w13_weight_scale
         w2_weight = self.w2_weight_packed
-        w2_scales = self.w2_weight_scale
+        w2_scales = self._welm_scale_2d(
+            self.w2_weight_scale, self.w2_weight_scale.size(1)
+        )
 
         n1 = w13_scales.size(1)
         gateup_output = torch.empty(
