@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass
+from contextvars import ContextVar
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Optional, Union
 
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 _AITER_UNIFIED_MOE_CONFIG_CACHE: dict[tuple, Any] = {}
 _AITER_UNIFIED_MOE_FALLBACK_WARNINGS: set[tuple] = set()
+welm_prequant = ContextVar('welm_prequant', default=None)
 
 
 class _AiterWeightLayout(msgspec.Struct, frozen=True, kw_only=True):
@@ -936,8 +938,24 @@ class AiterRunnerCore(MoeRunnerCore):
             or runner_input.output_dtype == runner_input.hidden_states.dtype
         )
 
+        source = runner_input.hidden_states
+        pending = welm_prequant.get()
+        if (pending is not None and moe_config.solution_type == MoeSolutionType.MOE_C
+                and quant_info.use_fp8_w8a8 and a1_scale is None and block_shape is None
+                and not self.config.apply_router_weight_on_input):
+            original, packed, scales = pending
+            if (source.data_ptr() != original.data_ptr() or source.shape != original.shape
+                    or source.stride() != original.stride() or source.dtype != torch.bfloat16
+                    or packed.shape != source.shape or packed.dtype != torch.float8_e4m3fn
+                    or scales.shape != (source.shape[0], 1) or scales.dtype != torch.float32):
+                raise RuntimeError('WeLM AITER prequant input changed during dispatch')
+            source, a1_scale = packed, scales
+            inplace = False
+            if not getattr(type(self), '_welm_quant_logged', False):
+                type(self)._welm_quant_logged = True
+                print('WeLM AITER norm active', source.shape[0], flush=True)
         output = aiter_moe(
-            hidden_states=runner_input.hidden_states,
+            hidden_states=source,
             w1=w1,
             w2=w2,
             topk_weights=runner_input.topk_weights,

@@ -154,6 +154,7 @@ _WELM_FUSE_SHARED_EXPERT = get_bool_env_var("WELM_FUSE_SHARED_EXPERT", "true")
 # Also fuse when routed experts are channel-fp8: the shared expert is quantized
 # per output channel into the extra slot at load time.
 _WELM_FUSE_SHARED_FP8 = get_bool_env_var("WELM_FUSE_SHARED_FP8", "false")
+_WELM_AITER_AR_POOL = get_bool_env_var("WELM_AITER_AR_POOL", "false")
 # Fuse the MoE per-token fp8 activation quant into the post-attention norm (decode + prefill).
 _WELM_NORM_QUANT = os.environ.get("WELM_NORM_QUANT", "0") == "1"
 # Add the shared-expert output inside the routed MoE's top-k reduction (fp8 marlin path).
@@ -371,21 +372,116 @@ def welm_embed_with_oe(
 # hipBLASLt (1.4-1.6x at M >= 512); decode-sized ones stay bf16 (fp8 has a ~35 us
 # floor there). Weights are quantized lazily from the bf16 copy. 0 = off.
 _WELM_DENSE_FP8_MIN_M = int(os.environ.get("WELM_DENSE_FP8_MIN_M", "0"))
+_WELM_GATE_QUANT = os.environ.get("WELM_GATE_QUANT") == "1"
+_WELM_INPUT_QUANT = os.environ.get('WELM_INPUT_QUANT') == '1'
+_WELM_LEAN_NORM = os.environ.get('WELM_LEAN_NORM') == '1'
+_WELM_AITER_NORM = os.environ.get('WELM_AITER_NORM') == '1'
+_WELM_PEER_SUM = bool(os.environ.get('WELM_PEER_SUM_LIB'))
+_WELM_PEER_NORM = _WELM_PEER_SUM and os.environ.get('WELM_PEER_NORM') == '1'
+_WELM_PEER_INPUT = _WELM_PEER_SUM and _WELM_INPUT_QUANT and os.environ.get('WELM_PEER_INPUT') == '1'
+if _WELM_PEER_INPUT:
+    from welm_input_quant import peer_input_quant
+if _WELM_PEER_NORM:
+    from welm_peer_norm import pending as peer_norm_scope, apply_norm as peer_norm_apply
+    from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
+_WELM_DIRECT_PROJECT = _WELM_PEER_NORM and bool(os.environ.get('WELM_PROJECTION_LIB'))
+if _WELM_DIRECT_PROJECT:
+    from welm_peer_norm import direct_project
+if _WELM_PEER_SUM:
+    from welm_peer_sum import pending as peer_sum_scope
+if _WELM_AITER_NORM:
+    from sglang.srt.layers.moe.moe_runner.aiter import welm_prequant
+_WELM_LEAN_INPUT = os.environ.get('WELM_LEAN_INPUT') == '1'
+_WELM_LEAN_MIRROR = os.environ.get('WELM_LEAN_MIRROR') == '1'
+_WELM_COMPACT_ROUTER = os.environ.get('WELM_COMPACT_ROUTER') == '1'
+_WELM_MIRROR_TAIL = os.environ.get('WELM_MIRROR_TAIL') == '1' and os.environ.get('WELM_MOE_TILES') == '1'
+_WELM_LAST_BLOCK = _WELM_MIRROR_TAIL and os.environ.get('WELM_LAST_BLOCK') == '1'
+_WELM_LAST_PROJECTION = _WELM_LAST_BLOCK and os.environ.get('WELM_LAST_PROJECTION') == '1'
+_WELM_ROPE_QUANT = os.environ.get('WELM_ROPE_QUANT') == '1'
+_WELM_ROPE_VIEW = os.environ.get('WELM_ROPE_VIEW') == '1'
+_welm_rope_verified = set()
+_WELM_ROPE_TWO_WARPS = os.environ.get('WELM_ROPE_TWO_WARPS') == '1'
+_WELM_DECODE_ROPE = os.environ.get('WELM_DECODE_ROPE') == '1'
+_WELM_MIRROR_ROPE = os.environ.get('WELM_MIRROR_ROPE') == '1'
+if _WELM_MIRROR_ROPE:
+    from welm_mirror_rope import mirror_rope
+if _WELM_MIRROR_TAIL:
+    from welm_moe_tiles import mirror_prefill_rows
+_welm_input_reported = False
+if _WELM_INPUT_QUANT:
+    from welm_input_quant import input_quant
+if _WELM_GATE_QUANT:
+    from welm_gate_quant import gate_quant
+_WELM_DENSE_AR_POOL = get_bool_env_var("WELM_DENSE_AR_POOL", "false")
 _welm_fp8_wcache: Dict[Tuple[int, Tuple[int, ...]], Tuple[torch.Tensor, torch.Tensor]] = {}
+_WELM_QKVG_ALIGN = os.environ.get('WELM_QKVG_ALIGN') == '64'
+_welm_aligned_cache = {}
+_welm_aligned_verified = set()
+_WELM_QKVO_DECODE = get_bool_env_var('WELM_QKVO_DECODE', 'false')
+_welm_offline_reported = set()
+
+
+def _welm_load_qkvo(attention, tensors):
+    rank = attention.attn_tp_rank
+    device = attention.qkv_proj.weight.device
+    parts = {}
+    for proj in 'qkvo':
+        weight = tensors[proj + '_proj.weight']
+        scale = tensors[proj + '_proj.weight_scale']
+        if (weight.dtype != torch.float8_e4m3fn or scale.dtype != torch.float32
+                or scale.shape != (weight.shape[0], 1)):
+            raise ValueError('Invalid WeLM channel FP8 projection: ' + proj)
+        if proj == 'o':
+            weight = weight.narrow(1, rank * attention.q_size, attention.q_size)
+        else:
+            width = attention.q_size if proj == 'q' else attention.kv_size
+            copies = get_attention_tp_size() // (weight.shape[0] // width)
+            offset = (rank // copies) * width
+            weight = weight.narrow(0, offset, width)
+            scale = scale.narrow(0, offset, width)
+        parts[proj] = (weight.contiguous().to(device), scale.contiguous().to(device))
+    attention._offline_qkvo = parts
+    for proj, target in [('qkv', attention.qkv_proj.weight), ('o', attention.o_proj.weight)]:
+        restored = torch.cat([parts[key][0].float() * parts[key][1] for key in proj])
+        if restored.shape != target.shape:
+            raise ValueError((proj, restored.shape, target.shape))
+        target.data.copy_(restored)
+    attention.o_proj.weight._offline_fp8 = parts['o']
+
+
+def _welm_bind_qkvo(attention):
+    parts = attention._offline_qkvo
+    gate = attention.gate_proj.weight.data.float()
+    scale = (gate.abs().amax(1, keepdim=True) / 448).clamp(min=1e-8)
+    rows = [parts[key] for key in ('q' if hasattr(attention, 'qkv_proj_weight') else 'qkv')]
+    rows.append(((gate / scale).to(torch.float8_e4m3fn), scale))
+
+    def bind(target):
+        packed = torch.cat([weight.view(torch.uint8) for weight, _ in rows]).view(torch.float8_e4m3fn)
+        if target is None or packed.shape != target.shape:
+            raise ValueError('WeLM offline QKVO requires matching fused gate layout')
+        target._offline_fp8 = (packed, torch.cat([scales for _, scales in rows]))
+
+    bind(attention.qkvg_weight)
+    if attention.qkvgm_weight is not None:
+        for source in attention.welm_kv_mirror_source_ids:
+            mirror = LayerManager.decoder_layer[source].self_attn._offline_qkvo
+            rows.extend([mirror['k'], mirror['v']])
+        bind(attention.qkvgm_weight)
 
 
 def _welm_dense_fp8_ok(x: torch.Tensor, w: torch.Tensor) -> bool:
     return (
         _WELM_DENSE_FP8_MIN_M > 0
         and x.dim() == 2
-        and x.shape[0] >= _WELM_DENSE_FP8_MIN_M
         and x.dtype == torch.bfloat16
         and w.dtype == torch.bfloat16
-        and not torch.cuda.is_current_stream_capturing()
+        and ((_WELM_QKVO_DECODE and hasattr(w, '_offline_fp8') and x.shape[0] > 0)
+             or (x.shape[0] >= _WELM_DENSE_FP8_MIN_M and not torch.cuda.is_current_stream_capturing()))
     )
 
 
-def _welm_fp8_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+def _welm_fp8_linear(x: Optional[torch.Tensor], w: torch.Tensor, input_quant_args=None, direct=False, pad_qkvg=False) -> torch.Tensor:
     from lightop.gemm_ops import (
         hipblaslt_w8a8_channelwise_gemm,
         hipblaslt_w8a8_channelwise_gemm_kme,
@@ -393,19 +489,46 @@ def _welm_fp8_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     from lightop.quant.fp8 import per_token_quant_fp8
 
     key = (w.data_ptr(), tuple(w.shape))
-    ent = _welm_fp8_wcache.get(key)
+    cache = _welm_aligned_cache if pad_qkvg else _welm_fp8_wcache
+    offline = getattr(w, '_offline_fp8', None)
+    ent = offline if offline is not None and not pad_qkvg else cache.get(key)
+    if offline is not None:
+        if ent is None:
+            padding = (0, 0, 0, -w.shape[0] % 64)
+            ent = (F.pad(offline[0].view(torch.uint8), padding).view(torch.float8_e4m3fn),
+                   F.pad(offline[1], padding, value=1.0))
+            cache[key] = ent
+        mode = (w.shape[0], torch.cuda.is_current_stream_capturing(), pad_qkvg)
+        if mode not in _welm_offline_reported:
+            _welm_offline_reported.add(mode)
+            print('WeLM offline QKVO GEMM width/capture/pad', mode, flush=True)
     if ent is None:
-        ws = (w.float().abs().amax(1, keepdim=True) / 448.0).clamp(min=1e-8)
-        ent = ((w.float() / ws).to(torch.float8_e4m3fn).contiguous(), ws.contiguous())
-        _welm_fp8_wcache[key] = ent
+        weight = F.pad(w, (0, 0, 0, -w.shape[0] % 64)) if pad_qkvg else w
+        ws = (weight.float().abs().amax(1, keepdim=True) / 448.0).clamp(min=1e-8)
+        ent = ((weight.float() / ws).to(torch.float8_e4m3fn).contiguous(), ws.contiguous())
+        cache[key] = ent
     w8, ws = ent
-    q, xs = per_token_quant_fp8(x.contiguous(), dtype=torch.float8_e4m3fn)
+    q, xs = input_quant_args if input_quant_args is not None else per_token_quant_fp8(x.contiguous(), dtype=torch.float8_e4m3fn)
     m, k = q.shape
     n = w8.shape[0]
+    if direct:
+        return direct_project(q, w8, xs, ws, lambda: _welm_fp8_linear(x, w, input_quant_args))
     try:
-        out = hipblaslt_w8a8_channelwise_gemm(q, w8, xs, ws, m, n, k, "NT", x.dtype, None)[1]
+        out = hipblaslt_w8a8_channelwise_gemm(q, w8, xs, ws, m, n, k, "NT", w.dtype, None)[1]
     except RuntimeError:
-        out = hipblaslt_w8a8_channelwise_gemm_kme(q, w8, xs, ws, m, n, k, "NT", x.dtype, None)[1]
+        if pad_qkvg:
+            return _welm_fp8_linear(x, w, input_quant_args)
+        out = hipblaslt_w8a8_channelwise_gemm_kme(q, w8, xs, ws, m, n, k, "NT", w.dtype, None)[1]
+    if pad_qkvg:
+        width = w.shape[0]
+        projected = out.view(m, n)[:, :width]
+        if width not in _welm_aligned_verified:
+            reference = _welm_fp8_linear(x, w, input_quant_args)
+            if not torch.equal(reference.view(torch.uint8), projected.view(torch.uint8)):
+                raise RuntimeError('WeLM aligned projection mismatch')
+            _welm_aligned_verified.add(width)
+            print('WeLM aligned projection verified', width, flush=True)
+        return projected
     return out.view(m, n)  # lightop returns [1, M, N]
 
 
@@ -415,7 +538,17 @@ class _WelmDenseFp8Method:
     def __init__(self, inner):
         self.inner = inner
 
+    def apply_into(self, layer, inputs, output, bias=None):
+        if _WELM_QKVO_DECODE and bias is None and hasattr(layer.weight, '_offline_fp8') and inputs.shape[0]:
+            return output.copy_(_welm_fp8_linear(inputs, layer.weight))
+        return self.inner.apply_into(layer, inputs, output, bias=bias)
+
     def apply(self, layer, x, bias=None, **kw):
+        if (_WELM_GATE_QUANT and kw.keys() == {"input_quant_args"} and bias is None
+                and (_welm_dense_fp8_ok(x, layer.weight) or
+                     (_WELM_LAST_PROJECTION and x.shape == (128, 3072) and layer.weight.shape == (2048, 3072)
+                      and layer.weight.dtype == torch.bfloat16 and kw['input_quant_args'] is not None))):
+            return _welm_fp8_linear(x, layer.weight, kw["input_quant_args"])
         if bias is None and not kw and _welm_dense_fp8_ok(x, layer.weight):
             return _welm_fp8_linear(x, layer.weight)
         return self.inner.apply(layer, x, bias=bias, **kw)
@@ -424,11 +557,19 @@ class _WelmDenseFp8Method:
         return getattr(self.inner, name)
 
 
-def _welm_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+def _welm_linear(x: Optional[torch.Tensor], w: torch.Tensor, prequant=None) -> torch.Tensor:
     from sglang.srt.layers.welmv4_fast_op import skinny_gemm, skinny_gemm_supported
 
-    if _welm_dense_fp8_ok(x, w):
-        return _welm_fp8_linear(x, w)
+    if x is None or _welm_dense_fp8_ok(x, w):
+        assert x is not None or (prequant is not None and w.dtype == torch.bfloat16)
+        if prequant is not None:
+            global _welm_input_reported
+            if not _welm_input_reported:
+                print('WeLM input quant active', prequant[0].shape[0], flush=True)
+                _welm_input_reported = True
+        pad_qkvg = (_WELM_QKVG_ALIGN and prequant is not None and w.shape in ((3596, 2048), (4108, 2048))
+                    and 4096 <= prequant[0].shape[0] <= 32768 and not torch.cuda.is_current_stream_capturing())
+        return _welm_fp8_linear(x, w, prequant, pad_qkvg=pad_qkvg)
     if x.dim() == 2 and skinny_gemm_supported(x, w):
         return skinny_gemm(x, w)
     return F.linear(x, w)
@@ -1194,6 +1335,24 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # The fp8 routed MoE can take the per-token quant produced by the post-attn norm.
         self._prequant = None
         self.accepts_prequant = quant_config is not None and not self.use_a2a
+        self.aiter_ar_pool = False
+        if _WELM_AITER_AR_POOL and self.fuse_shared_expert and self.accepts_prequant:
+            from sglang.srt.layers.moe import get_moe_runner_backend
+
+            self.aiter_ar_pool = get_moe_runner_backend().is_aiter() and self.tp_size == 2
+            if self.aiter_ar_pool:
+                self.accepts_prequant = False
+        self.compact_router = False
+        if _WELM_COMPACT_ROUTER and self.aiter_ar_pool:
+            from sglang.srt.environ import envs
+
+            self.compact_router = (
+                self.topk.topk_config.num_fused_shared_experts == 0
+                and not self.topk.enable_waterfill
+                and not envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
+                and not envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
+                and not envs.SGLANG_SIMULATED_EXPERT_BALANCE.get()
+            )
         if _WELM_MOE_SUM_SHARED and self.accepts_prequant:
             # moe_sum writes routed + shared into a fresh buffer, not the MoE input.
             self.experts.moe_runner_config.inplace = False
@@ -1271,11 +1430,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        hidden_states_fp32: torch.Tensor,
+        hidden_states_fp32: Optional[torch.Tensor],
         forward_batch: Optional[ForwardBatch] = None,
         use_reduce_scatter: bool = False,
         return_components: bool = False,
         skip_component_output: bool = False,
+        mirror_rows: Optional[int] = None,
     ) -> torch.Tensor:
         dump_this_layer = _welm_should_dump_layer(self.layer_id)
         dump_prefix = f"model.layers.{self.layer_id}.mlp"
@@ -1306,9 +1466,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 self.gate_weight_bf16,
                 self.expert_bias,
                 self.topk.topk_config.top_k,
-                write_scores=True,
+                write_scores=not self.compact_router,
                 shared_expert_id=self.num_experts if self.fuse_shared_expert else -1,
+                ids_dtype=torch.int32 if self.compact_router else torch.int64,
+                prefill_order=mirror_rows is not None,
             )
+            if self.compact_router and num_tokens >= 4096 and not getattr(Qwen2MoeSparseMoeBlock, '_compact_logged', False):
+                Qwen2MoeSparseMoeBlock._compact_logged = True
+                logger.info('WeLM compact router active: int32 ids, no score buffer')
             self._precomputed_topk = (topk_weights, topk_ids)
         else:
             router_logits = mmq_style_router_linear(hidden_states, self.gate.weight)
@@ -1355,7 +1520,28 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and not dump_this_layer
         ):
             welm_ar_pool.arm(self._arn_off)
-        if prequant is not None and prequant[0].shape[0] == num_tokens:
+        peer_state = None
+        if _WELM_AITER_NORM and self.aiter_ar_pool and prequant is not None:
+            if (_WELM_PEER_SUM and self.tp_size == 2 and not use_reduce_scatter and not self.use_a2a
+                    and self.fuse_shared_expert and shared_output is None and not moe_kwargs
+                    and not return_components and not dump_this_layer and 4096 <= num_tokens <= 32768
+                    and hidden_dim == 2048 and not torch.cuda.is_current_stream_capturing()):
+                peer_state = {'rows': num_tokens}
+                if _WELM_PEER_INPUT and getattr(self, '_peer_input_defer', False):
+                    peer_state['defer'] = True
+                peer_token = peer_sum_scope.set(peer_state)
+            token = welm_prequant.set((hidden_states, *prequant))
+            if mirror_rows is not None:
+                tile_token = mirror_prefill_rows.set(mirror_rows)
+            try:
+                experts_output = self.experts(hidden_states, topk_output, **moe_kwargs)
+            finally:
+                if mirror_rows is not None:
+                    mirror_prefill_rows.reset(tile_token)
+                welm_prequant.reset(token)
+                if peer_state is not None:
+                    peer_sum_scope.reset(peer_token)
+        elif prequant is not None and prequant[0].shape[0] == num_tokens:
             if not getattr(Qwen2MoeSparseMoeBlock, "_nq_logged", False):
                 Qwen2MoeSparseMoeBlock._nq_logged = True
                 logger.info("WELM_NORM_QUANT: MoE uses fused post-attn-norm fp8 quant")
@@ -1400,7 +1586,15 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         ):
             welm_arn.set_pending(final_hidden_states)
         elif self.tp_size > 1 and not use_reduce_scatter and not self.use_a2a:
-            final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
+            if peer_state is not None and 'output' in peer_state:
+                if peer_state['output'] != final_hidden_states.data_ptr():
+                    raise RuntimeError('Peer sum output changed before TP reduction')
+                if 'incoming' in peer_state:
+                    if hasattr(forward_batch, 'welm_peer_input'):
+                        raise RuntimeError('Unconsumed peer input')
+                    forward_batch.welm_peer_input = peer_state
+            else:
+                final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
 
         final_hidden_states = final_hidden_states.view(num_tokens, hidden_dim)
         if return_components:
@@ -1894,6 +2088,7 @@ class Qwen2MoeAttention(nn.Module):
         forward_batch: ForwardBatch,
         skip_o_norm: bool = False,
         kv_mirror_states: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None,
+        input_prequant=None,
     ) -> torch.Tensor:
         dump_this_layer = _welm_should_dump_layer(self.layer_idx)
         dump_prefix = f"model.layers.{self.layer_idx}.self_attn"
@@ -1907,7 +2102,7 @@ class Qwen2MoeAttention(nn.Module):
             # own K/V weights.  This is important when 48, 49 and 50 all
             if use_qkvg and self.qkvgm_weight is not None:
                 # One GEMM: [q k v | gate | mirror K/V for every consumer].
-                out = _welm_linear(hidden_states, self.qkvgm_weight)
+                out = _welm_linear(hidden_states, self.qkvgm_weight, input_prequant)
                 n_qkvg = self.qkvg_weight.shape[0]
                 qkv, gate = out[..., :n_qkvg].split(
                     [n_qkvg - self.num_heads, self.num_heads], dim=-1
@@ -1923,7 +2118,7 @@ class Qwen2MoeAttention(nn.Module):
                 q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             else:
                 if use_qkvg:
-                    qkv = _welm_linear(hidden_states, self.qkvg_weight)
+                    qkv = _welm_linear(hidden_states, self.qkvg_weight, input_prequant)
                     qkv, gate = qkv.split(
                         [qkv.shape[-1] - self.num_heads, self.num_heads], dim=-1
                     )
@@ -1974,7 +2169,7 @@ class Qwen2MoeAttention(nn.Module):
                         hidden_states, self.qkv_proj_weight, self.qkv_proj_bias
                     )
         elif use_qkvg:
-            q, k, v, gate = _welm_linear(hidden_states, self.qkvg_weight).split(
+            q, k, v, gate = _welm_linear(hidden_states, self.qkvg_weight, input_prequant).split(
                 [self.q_size, self.kv_size, self.kv_size, self.num_heads], dim=-1
             )
         else:
@@ -2013,6 +2208,7 @@ class Qwen2MoeAttention(nn.Module):
         )
         q_prescaled = False
         attn_kwargs_save = True
+        query_quant = None
         if use_fast_qk:
             # The HCU paged-attention path used for decode / target verify
             # rescales q by softmax_scale / default_scale; fold that into the
@@ -2036,7 +2232,32 @@ class Qwen2MoeAttention(nn.Module):
                 )
                 if bufs is not None and bufs[0].shape[1] == k.shape[1] // self.head_dim:
                     kv_store = (v, bufs[0], bufs[1], forward_batch.out_cache_loc) + tuple(bufs[2:])
-            k, q = welm_qk_norm_rope(
+            if (_WELM_ROPE_QUANT and input_prequant is not None and mode.is_extend_without_speculative()
+                    and q.shape[1] == 3072 and self.head_dim == 256 and self.qk_rope_head_dim == 64
+                    and getattr(self.attn, 'welm_query_scales', None) is not None):
+                amax, calibration = self.attn.welm_query_scales
+                query_quant = (torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=q.device), amax, calibration)
+            two_warps = (_WELM_ROPE_TWO_WARPS and query_quant is not None and k.shape[1] == 256
+                         and q.stride(0) == k.stride(0) and q.stride(0) in (3596, 4108, 3648, 4160))
+            split_decode = (
+                _WELM_DECODE_ROPE and kv_store is not None and len(kv_store) == 5
+                and 8 <= q.shape[0] <= 64 and q.shape[1] == 3072 and k.shape[1] == 256
+                and self.head_dim == 256 and self.qk_rope_head_dim == 64 and self.k_norm is not None
+                and (q.stride(0), k.stride(0)) in ((3596, 3596), (4108, 4108), (3084, 4108))
+                and kv_store[1].dtype == torch.float8_e4m3fn and kv_store[1].shape[2] == 64
+            )
+            rope_view = (_WELM_ROPE_VIEW and two_warps and use_qkvg and not _WELM_QKV_CAP
+                         and q.shape[0] >= 4096 and q.dtype == torch.bfloat16
+                         and not torch.cuda.is_current_stream_capturing())
+            verify_view = rope_view and q.stride(0) not in _welm_rope_verified
+            if verify_view:
+                reference_quant = torch.empty_like(query_quant[0])
+                reference_key, reference_query = welm_qk_norm_rope(
+                    q, k, positions, self.rotary_emb.cos_sin_cache, self.head_dim, self.qk_rope_head_dim,
+                    self.k_norm.weight if self.k_norm is not None else None,
+                    self.k_norm.eps if self.k_norm is not None else 1e-6, return_q=True,
+                    query_quant=(reference_quant, amax, calibration), rope_warps=2)
+            rope_result = welm_qk_norm_rope(
                 q,
                 k,
                 positions,
@@ -2046,11 +2267,28 @@ class Qwen2MoeAttention(nn.Module):
                 self.k_norm.weight if self.k_norm is not None else None,
                 self.k_norm.eps if self.k_norm is not None else 1e-6,
                 q_scale=q_ratio,
-                # q is a strided view of the fused projection output; a
-                # contiguous q here saves the attention backend a copy kernel.
-                return_q=True,
+                return_q=not rope_view,
                 kv_store=kv_store,
+                query_quant=query_quant,
+                rope_warps=2 if two_warps or split_decode else 4,
+                query_block=4 if split_decode else None,
             )
+            if rope_view:
+                k = rope_result
+                if verify_view:
+                    for actual, expected in ((q, reference_query), (k, reference_key), (query_quant[0], reference_quant)):
+                        if not torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)):
+                            raise RuntimeError('WeLM rope view mismatch')
+                    _welm_rope_verified.add(q.stride(0))
+                    print('WeLM rope view verified', q.stride(0), flush=True)
+            else:
+                k, q = rope_result
+            if split_decode and not getattr(Qwen2MoeAttention, '_decode_rope_logged', False):
+                Qwen2MoeAttention._decode_rope_logged = True
+                print('WeLM decode rope active', q.shape[0], flush=True)
+            if two_warps and not getattr(Qwen2MoeAttention, '_two_warps_logged', False):
+                Qwen2MoeAttention._two_warps_logged = True
+                print('WeLM rope two warps active', q.shape[0], flush=True)
             if kv_store is not None:
                 attn_kwargs_save = False
             q_prescaled = q_prescaled and q_ratio != 1.0
@@ -2084,9 +2322,20 @@ class Qwen2MoeAttention(nn.Module):
             and forward_batch.forward_mode.is_decode()
             and not dump_this_layer
         )
+        deferred = None
+        if (_WELM_GATE_QUANT and not dump_this_layer and gate is not None
+                and forward_batch.forward_mode.is_extend() and self.num_heads == 12
+                and self.head_dim == 256 and gate.shape == (q.shape[0], 12) and gate.stride(1) == 1
+                and self.o_proj.input_is_parallel and self.o_proj.bias is None
+                and isinstance(self.o_proj.quant_method, _WelmDenseFp8Method)
+                and _welm_dense_fp8_ok(q.view(q.shape[0], -1), self.o_proj.weight)):
+            deferred = []
+            forward_batch.welm_gate_descale = deferred
         if hand_gate:
             _fa_iface.WELM_OUT_GATE = gate
             _fa_iface.WELM_OUT_GATE_DONE = False
+        if query_quant is not None:
+            forward_batch.welm_query_quant = (q.data_ptr(), query_quant)
         try:
             if q_prescaled:
                 _fa_iface.WELM_Q_PRESCALED = True
@@ -2097,13 +2346,26 @@ class Qwen2MoeAttention(nn.Module):
             else:
                 attn_output = self.attn(q, k, v, forward_batch, **attn_kwargs)
         finally:
+            if query_quant is not None:
+                del forward_batch.welm_query_quant
+            if deferred is not None:
+                del forward_batch.welm_gate_descale
             gate_applied = hand_gate and _fa_iface.WELM_OUT_GATE_DONE
             if hand_gate:
                 _fa_iface.WELM_OUT_GATE = None
                 _fa_iface.WELM_OUT_GATE_DONE = False
+        projection_indices = None
+        if (_WELM_LAST_PROJECTION and deferred is not None and getattr(forward_batch, 'welm_last_block', False)
+                and self.o_proj.tp_size == 2 and self.o_proj.reduce_results
+                and self.o_proj.weight.shape == (2048, 3072) and attn_output.shape[0] >= 4096
+                and 0 < forward_batch.extend_seq_lens.numel() <= 128):
+            projection_indices = _welm_last_index(forward_batch)
+            forward_batch.welm_projection_indices = projection_indices
         return self._attn_post(
             attn_output, hidden_states, dump_this_layer, dump_prefix, skip_o_norm, gate,
             gate_applied=gate_applied,
+            deferred=deferred,
+            projection_indices=projection_indices,
         )
 
     def build_qkvg_weight(self):
@@ -2171,6 +2433,32 @@ class Qwen2MoeAttention(nn.Module):
     def _qk_norm_rope_ref(
         self, positions, q, k, forward_batch, dump_this_layer, dump_prefix
     ):
+        if (
+            _WELM_MIRROR_ROPE and not dump_this_layer and k.shape[0] >= 4096
+            and forward_batch.enable_kv_mirror
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and self.kv_mirror_layer_idx in self.kv_mirror_layers
+            and self.q_norm is None and self.k_norm is not None
+            and self.head_dim == 256 and self.qk_rope_head_dim == 64
+            and q.dtype == k.dtype == torch.bfloat16 and q.is_cuda
+            and q.ndim == k.ndim == 2 and q.shape[1] == 3072 and k.shape[1] == 256
+            and q.stride() == (3084, 1) and k.stride() in ((4108, 1), (4160, 1))
+            and self.k_norm.weight.numel() == 256 and self.k_norm.weight.is_contiguous()
+            and positions.numel() == k.shape[0] and positions.is_contiguous()
+            and forward_batch.custom_last_index is not None
+            and forward_batch.custom_last_index.numel() == q.shape[0]
+            and forward_batch.custom_last_index.is_contiguous()
+            and self.rotary_emb.cos_sin_cache.shape[-1] == 64
+            and self.rotary_emb.cos_sin_cache.is_contiguous()
+            and self.rotary_emb.cos_sin_cache.dtype in (torch.bfloat16, torch.float32)
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            result = mirror_rope(q, k, self.k_norm.weight, positions, self.rotary_emb.cos_sin_cache,
+                                 forward_batch.custom_last_index, self.k_norm.eps)
+            if not getattr(Qwen2MoeAttention, '_mirror_rope_logged', False):
+                Qwen2MoeAttention._mirror_rope_logged = True
+                print('WeLM mirror rope active', k.shape[0], q.shape[0], flush=True)
+            return result
         q_shape = q.shape
         k_shape = k.shape
         q_by_head = q.view(*q.shape[:-1], q.shape[-1] // self.head_dim, self.head_dim)
@@ -2216,10 +2504,18 @@ class Qwen2MoeAttention(nn.Module):
         skip_o_norm,
         gate=None,
         gate_applied=False,
+        deferred=None,
+        projection_indices=None,
     ):
         if dump_this_layer:
             _welm_dump_tensor(f"{dump_prefix}.attn_output", attn_output)
-        if gate_applied:
+        input_quant_args = None
+        if projection_indices is not None:
+            input_quant_args = gate_quant(gate, attn_output, *deferred, indices=projection_indices, pad=128)
+            attn_output = attn_output[:128]
+        elif deferred is not None:
+            input_quant_args = gate_quant(gate, attn_output, *deferred)
+        elif gate_applied:
             pass  # the HIP decode reduce already multiplied by sigmoid(gate)
         elif gate is not None and attn_output.dim() == 2:
             sigmoid_mul_strided_(gate, attn_output, self.num_heads)
@@ -2239,12 +2535,18 @@ class Qwen2MoeAttention(nn.Module):
                 _welm_dump_tensor(f"{dump_prefix}.gated_attn_output", attn_output)
 
         _arp_out = None
+        projection_method = self.o_proj.quant_method
+        if (input_quant_args is None and _WELM_DENSE_AR_POOL and isinstance(projection_method, _WelmDenseFp8Method)
+                and (not _welm_dense_fp8_ok(attn_output, self.o_proj.weight)
+                     or (_WELM_QKVO_DECODE and hasattr(self.o_proj.weight, '_offline_fp8')
+                         and attn_output.shape[0] < _WELM_DENSE_FP8_MIN_M))):
+            projection_method = projection_method.inner
         if (
             welm_ar_pool.ENABLED
             and attn_output.dim() == 2
             and self.o_proj.reduce_results
             and self.o_proj.tp_size > 1
-            and type(self.o_proj.quant_method).__name__ == "UnquantizedLinearMethod"
+            and type(projection_method).__name__ == "UnquantizedLinearMethod"
             and getattr(self.o_proj, "bias", None) is None
         ):
             _arn_go = getattr(self, "_arn_defer", False) and welm_arn.ready()
@@ -2258,6 +2560,25 @@ class Qwen2MoeAttention(nn.Module):
             welm_arn.set_pending(output)
         elif _arp_out is not None:
             output, _ = self.o_proj(attn_output, output_tensor=_arp_out)
+        elif input_quant_args is not None:
+            scope = peer_norm_scope.get() if _WELM_PEER_NORM else None
+            defer = (scope is not None and projection_indices is None and skip_o_norm
+                     and attn_output.shape == (scope['rows'], 3072) and self.o_proj.tp_size == 2
+                     and self.o_proj.reduce_results and self.o_proj.input_is_parallel and self.o_proj.bias is None
+                     and not self.o_proj.use_dp_attention_reduce and not self.o_proj.use_decode_attn_tp
+                     and isinstance(projection_method, _WelmDenseFp8Method) and not should_skip_mlp_all_reduce())
+            if (defer and _WELM_DIRECT_PROJECT and self.o_proj.weight.shape == (2048, 3072)
+                    and _welm_dense_fp8_ok(attn_output, self.o_proj.weight)):
+                output = _welm_fp8_linear(attn_output, self.o_proj.weight, input_quant_args, direct=True)
+            else:
+                output, _ = self.o_proj(attn_output, input_quant_args=input_quant_args, skip_all_reduce=defer)
+            if defer:
+                scope['output'] = output
+            if projection_indices is not None:
+                output = output[:projection_indices.numel()]
+                if not getattr(self, '_welm_projection_logged', False):
+                    self._welm_projection_logged = True
+                    print('WeLM last projection active', output.shape[0], flush=True)
         else:
             output, _ = self.o_proj(attn_output)
         if dump_this_layer:
@@ -2350,7 +2671,7 @@ class Qwen2MoeDecoderLayer(nn.Module):
             qk_norm=qk_norm,
             k_norm=k_norm,
             qk_rope_head_dim=qk_rope_head_dim,
-            quant_config=quant_config,
+            quant_config=None if getattr(config, 'welm_qkvo_fp8_channel', False) else quant_config,
             dual_chunk_attention_config=dual_chunk_attention_config,
             qkv_bias=qkv_bias,
             out_bias=out_bias,
@@ -2437,6 +2758,8 @@ class Qwen2MoeDecoderLayer(nn.Module):
             self.ppln and self.layer_id not in self.prenorm_layer_idx
         )
         use_dp_layer_communicator = is_dp_attention_enabled()
+        mirror_rows = None
+        input_prequant = None
         _arn_in = welm_arn.ENABLED and welm_arn.take_pending(hidden_states)
         if _arn_in and not (
             residual_after_layernorm
@@ -2456,6 +2779,36 @@ class Qwen2MoeDecoderLayer(nn.Module):
             hidden_states, _, residual = welm_arn.ar_input_norm(
                 hidden_states, residual, self.input_layernorm.weight, self.input_layernorm.eps
             )
+        elif (_WELM_INPUT_QUANT and residual_after_layernorm and not dump_this_layer
+              and forward_batch.forward_mode.is_extend() and self.self_attn.qkvg_weight is not None
+              and self.self_attn.kv_mirror_layer_idx not in self.kv_mirror_layers
+              and hidden_states.ndim == 2 and hidden_states.shape[1] == 2048
+              and hidden_states.shape[0] >= max(4096, _WELM_DENSE_FP8_MIN_M) and _WELM_DENSE_FP8_MIN_M > 0
+              and hidden_states.dtype in (torch.bfloat16, torch.float32) and hidden_states.is_contiguous()
+              and self.input_layernorm.weight.dtype == torch.bfloat16
+              and (residual is None or (residual.dtype == torch.float32 and residual.is_contiguous()))
+              and not torch.cuda.is_current_stream_capturing()):
+            mirror_source = self.self_attn.kv_mirror_layer_idx in self.kv_mirror_imitated_layers
+            merged_mirror = (_WELM_LEAN_MIRROR and self.self_attn.qkvgm_weight is not None
+                             and self.self_attn.qkvgm_weight.dtype == torch.bfloat16)
+            lean_input = (_WELM_LEAN_INPUT and self.self_attn.qkvg_weight.dtype == torch.bfloat16
+                          and (not mirror_source or merged_mirror))
+            if _WELM_PEER_INPUT and hasattr(forward_batch, 'welm_peer_input'):
+                hidden_states, residual, input_prequant = peer_input_quant(
+                    forward_batch.welm_peer_input, hidden_states, residual, self.input_layernorm.weight,
+                    self.input_layernorm.eps, not lean_input)
+                del forward_batch.welm_peer_input
+            else:
+                hidden_states, residual, input_prequant = input_quant(
+                    hidden_states, residual, self.input_layernorm.weight, self.input_layernorm.eps,
+                    return_bf16=not lean_input,
+                )
+            if lean_input and mirror_source and not getattr(Qwen2MoeDecoderLayer, '_lean_mirror_logged', False):
+                Qwen2MoeDecoderLayer._lean_mirror_logged = True
+                print('WeLM lean mirror active', residual.shape[0], flush=True)
+            if lean_input and not getattr(Qwen2MoeDecoderLayer, '_lean_input_logged', False):
+                Qwen2MoeDecoderLayer._lean_input_logged = True
+                print('WeLM lean input active', residual.shape[0], flush=True)
         elif residual_after_layernorm:
             hidden_states, _, residual = self.input_layernorm(
                 hidden_states,
@@ -2478,6 +2831,8 @@ class Qwen2MoeDecoderLayer(nn.Module):
             )
             if residual is not None:
                 _welm_dump_tensor(f"model.layers.{self.layer_id}.attn.mixer.1", residual)
+        if _WELM_PEER_INPUT and hasattr(forward_batch, 'welm_peer_input'):
+            raise RuntimeError('Deferred MoE output skipped input quantization')
         use_mmq_norm_after_attn = residual_after_layernorm and self.self_attn.use_o_norm
         if welm_arn.ENABLED:
             self.self_attn._arn_defer = (
@@ -2488,14 +2843,52 @@ class Qwen2MoeDecoderLayer(nn.Module):
                 and residual is not None
                 and welm_arn.ready()
             )
-        if hidden_states.shape[0] != 0:
-            hidden_states = self.self_attn(
-                positions=positions,
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
-                skip_o_norm=use_mmq_norm_after_attn,
-                kv_mirror_states=kv_mirror_states,
-            )
+        mirror_candidate = (
+            _WELM_MIRROR_TAIL and self.kv_mirror_layers and self.layer_id + 1 == self.kv_mirror_layers[-1]
+            and use_mmq_norm_after_attn and not use_dp_layer_communicator
+            and _WELM_NORM_QUANT and _WELM_FAST_ROUTER and self.is_layer_sparse
+            and self.mlp.compact_router and self.mlp.gate_weight_bf16 is not None
+            and self.mlp.router_score_func == 'sigmoid' and forward_batch.enable_kv_mirror
+            and forward_batch.custom_last_index is None and forward_batch.forward_mode.is_extend_without_speculative()
+            and forward_batch.welm_last_index_override is None and not _welm_dump_enabled()
+            and not forward_batch.capture_hidden_mode.need_capture()
+            and get_global_server_args().speculative_algorithm is None and get_global_server_args().pp_size == 1
+        )
+        last_block = (_WELM_LAST_BLOCK and mirror_candidate and input_prequant is not None
+                      and _WELM_AITER_NORM and getattr(self.mlp, 'aiter_ar_pool', False)
+                      and 4096 <= residual.shape[0] <= min(32768, WELM_FAST_ROUTER_MAX_M))
+        projection_indices = None
+        peer_scope = None
+        if (_WELM_PEER_NORM and use_mmq_norm_after_attn and not use_dp_layer_communicator
+                and not mirror_candidate and not is_dp_attention_enabled() and not dump_this_layer
+                and _WELM_AITER_NORM and _WELM_LEAN_NORM and _WELM_NORM_QUANT and self.is_layer_sparse
+                and getattr(self.mlp, 'aiter_ar_pool', False) and residual is not None
+                and residual.dtype == torch.float32 and 4096 <= residual.shape[0] <= 32768
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and not torch.cuda.is_current_stream_capturing()):
+            peer_scope = {'rows': residual.shape[0]}
+        if input_prequant is not None or hidden_states.shape[0] != 0:
+            if last_block:
+                forward_batch.welm_last_block = True
+            if peer_scope is not None:
+                scope_token = peer_norm_scope.set(peer_scope)
+            try:
+                hidden_states = self.self_attn(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                    skip_o_norm=use_mmq_norm_after_attn,
+                    kv_mirror_states=kv_mirror_states,
+                    input_prequant=input_prequant,
+                )
+            finally:
+                if peer_scope is not None:
+                    peer_norm_scope.reset(scope_token)
+                if last_block:
+                    del forward_batch.welm_last_block
+                    if hasattr(forward_batch, 'welm_projection_indices'):
+                        projection_indices = forward_batch.welm_projection_indices
+                        del forward_batch.welm_projection_indices
         _arn_att = welm_arn.ENABLED and welm_arn.take_pending(hidden_states)
         if _arn_att and not welm_arn.supported(
             hidden_states, residual, self.self_attn.o_norm.weight, self.post_attention_layernorm.weight
@@ -2507,7 +2900,8 @@ class Qwen2MoeDecoderLayer(nn.Module):
             and forward_batch.forward_mode.is_extend_without_speculative()
             and self.layer_id == self.kv_mirror_layers[-1]
         ):
-            residual = residual[forward_batch.custom_last_index]
+            if not (_WELM_MIRROR_TAIL and residual.shape[0] == hidden_states.shape[0]):
+                residual = residual[forward_batch.custom_last_index]
             if is_dp_attention_enabled():
                 from sglang.srt.layers.dp_attention import (
                     get_attention_dp_rank,
@@ -2612,10 +3006,26 @@ class Qwen2MoeDecoderLayer(nn.Module):
                     hidden_states_fp32 = hidden_states.to(torch.float32)
         elif use_mmq_norm_after_attn:
             moe_prequant = None
+            original_rows = residual.shape[0] if projection_indices is not None else hidden_states.shape[0]
+            aiter_quant = (_WELM_AITER_NORM and not _arn_att and not dump_this_layer
+                           and getattr(self.mlp, 'aiter_ar_pool', False)
+                           and hidden_states.dtype == torch.bfloat16 and original_rows >= 4096
+                           and forward_batch.forward_mode.is_extend() and not torch.cuda.is_current_stream_capturing())
+            if last_block and (not aiter_quant or original_rows != residual.shape[0]):
+                raise RuntimeError('Last-block attention requires mirror pruning')
+            if mirror_candidate and aiter_quant and original_rows <= min(32768, WELM_FAST_ROUTER_MAX_M):
+                mirror_rows = original_rows
+                indices = projection_indices if projection_indices is not None else _welm_last_index(forward_batch)
+                forward_batch.custom_last_index = indices
+                if projection_indices is None:
+                    hidden_states = hidden_states[indices]
+                elif hidden_states.shape[0] != indices.numel():
+                    raise RuntimeError('Inconsistent mirror projection row count')
+                residual = residual[indices]
             if (
                 _WELM_NORM_QUANT
                 and self.is_layer_sparse
-                and getattr(self.mlp, "accepts_prequant", False)
+                and (aiter_quant or getattr(self.mlp, "accepts_prequant", False))
                 and not is_dp_attention_enabled()
                 and hidden_states.shape[0] > 0
             ):
@@ -2623,14 +3033,37 @@ class Qwen2MoeDecoderLayer(nn.Module):
                     torch.empty(hidden_states.shape, dtype=torch.float8_e4m3fn, device=hidden_states.device),
                     torch.empty((hidden_states.shape[0], 1), dtype=torch.float32, device=hidden_states.device),
                 )
-            hidden_states, residual, hidden_states_fp32 = (welm_arn.ar_norm_after_attn if _arn_att else mmq_style_norm_after_attn)(
+            norm_output = None
+            if (_arn_att and getattr(self.mlp, "aiter_ar_pool", False)
+                    and getattr(self.mlp, "_arn_defer", False)
+                    and self.mlp.experts.moe_runner_config.inplace and not dump_this_layer):
+                offset = welm_arn.region_off(2, hidden_states.numel() * hidden_states.element_size())
+                if offset:
+                    norm_output = welm_ar_pool.view(
+                        hidden_states.shape, hidden_states.dtype, hidden_states.device,
+                        what="aiter_moe", off=offset,
+                    )
+            lean_norm = (_WELM_LEAN_NORM and not _arn_att and self.is_layer_sparse
+                         and not dump_this_layer and hidden_states.shape[0] >= 4096)
+            norm_method = welm_arn.ar_norm_after_attn if _arn_att else mmq_style_norm_after_attn
+            if peer_scope is not None and 'output' in peer_scope:
+                if peer_scope.pop('output') is not hidden_states or _arn_att:
+                    raise RuntimeError('Deferred attention output changed before peer norm')
+                norm_method = peer_norm_apply
+            hidden_states, residual, hidden_states_fp32 = norm_method(
                 hidden_states,
                 residual,
                 self.self_attn.o_norm.weight,
                 self.post_attention_layernorm.weight,
                 self.post_attention_layernorm.eps,
                 quant_out=moe_prequant,
+                **({"aiter_quant": True} if aiter_quant else {}),
+                **({"return_fp32": False} if lean_norm else {}),
+                **({"out": norm_output} if norm_output is not None else {}),
             )
+            if lean_norm and not getattr(Qwen2MoeDecoderLayer, '_lean_logged', False):
+                Qwen2MoeDecoderLayer._lean_logged = True
+                print('WeLM lean norm active', hidden_states.shape[0], flush=True)
             if moe_prequant is not None:
                 self.mlp._prequant = moe_prequant
             if (
@@ -2689,6 +3122,7 @@ class Qwen2MoeDecoderLayer(nn.Module):
             forward_batch,
             use_reduce_scatter,
             return_components=dump_this_layer or self.is_final_layer,
+            **({'mirror_rows': mirror_rows} if mirror_rows is not None else {}),
             skip_component_output=(
                 self.is_final_layer
                 and residual is not None
@@ -3034,6 +3468,19 @@ class Qwen2MoeModel(nn.Module):
                     )
                 with get_global_expert_distribution_recorder().with_current_layer(i):
                     layer = self.layers[i]
+                    if _WELM_PEER_INPUT:
+                        following = self.layers[i + 1] if i + 1 < self.end_layer else None
+                        layer.mlp._peer_input_defer = (
+                            following is not None and (i + 1) not in self.layers_to_capture
+                            and forward_batch.forward_mode.is_extend_without_speculative()
+                            and not is_dp_attention_enabled() and not _welm_dump_enabled()
+                            and not torch.cuda.is_current_stream_capturing()
+                            and following.ppln and following.layer_id not in following.prenorm_layer_idx
+                            and following.self_attn.qkvg_weight is not None
+                            and following.self_attn.kv_mirror_layer_idx not in following.kv_mirror_layers
+                            and following.input_layernorm.weight.dtype == torch.bfloat16
+                            and 0 < _WELM_DENSE_FP8_MIN_M <= 4096
+                        )
                     if welm_arn.ENABLED:
                         welm_arn.setup()
                         nxt = self.layers[i + 1] if i + 1 < self.end_layer else None
@@ -3452,6 +3899,10 @@ class WeLMV4MoeForCausalLM(nn.Module):
         from sglang.srt.layers.welm_oe_host import host_dir as _oe_host_dir
 
         oe_on_host = _oe_host_dir() is not None
+        offline = getattr(self.config, 'welm_qkvo_fp8_channel', False)
+        pending_qkvo = {}
+        if offline and (get_pp_group().world_size != 1 or not _WELM_MERGE_GATE_PROJ or _WELM_DENSE_FP8_MIN_M <= 0):
+            raise ValueError('Offline QKVO requires PP1, merged gate and enabled dense FP8')
         for name, loaded_weight in weights:
             if oe_on_host and ".oe_embed." in name:
                 # Served from WELM_OE_HOST_DIR (exported once per node).
@@ -3499,6 +3950,11 @@ class WeLMV4MoeForCausalLM(nn.Module):
                         matched_prefix,
                         f"model.decoder_layers.{weight_suffix-num_target_layers}",
                     )
+            if offline and '.self_attn.' in name:
+                prefix, suffix = name.split('.self_attn.', 1)
+                if suffix.startswith(('q_proj.', 'k_proj.', 'v_proj.', 'o_proj.')):
+                    pending_qkvo.setdefault(prefix + '.self_attn', {})[suffix] = loaded_weight
+                    continue
             layer_id = get_layer_id(name)
             if (
                 layer_id in getattr(self, "_welm_ppmirror_ids", ())
@@ -3587,7 +4043,22 @@ class WeLMV4MoeForCausalLM(nn.Module):
                             weight_loader(param, loaded_weight)
                     else:
                         logger.warning(f"Parameter {name} not found in params_dict")
+        if offline:
+            for path, module in self.named_modules():
+                if isinstance(module, Qwen2MoeAttention):
+                    _welm_load_qkvo(module, pending_qkvo.pop(path))
+            if pending_qkvo:
+                raise ValueError(list(pending_qkvo))
         self.post_init_after_load_weights(is_nextn=is_nextn)
+        if offline:
+            bound = 0
+            for decoder in LayerManager.decoder_layer.values():
+                if hasattr(decoder.self_attn, '_offline_qkvo'):
+                    _welm_bind_qkvo(decoder.self_attn)
+                    bound += 1
+            if not bound:
+                raise ValueError('No offline attention layers found')
+            print('WeLM offline QKVO loaded', bound, 'decode', _WELM_QKVO_DECODE, flush=True)
 
     def get_embed_and_head(self):
         return [

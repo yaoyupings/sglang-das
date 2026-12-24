@@ -292,6 +292,16 @@ _WELM_VARLEN_PREFILL = __import__("os").environ.get("WELM_VARLEN_PREFILL_ATTN", 
 
 
 _welm_static_amax_cache = {}
+_WELM_FAST_PAGED = __import__("os").environ.get("WELM_FAST_PAGED", "0") == "1"
+_WELM_TILE_MODE = __import__('os').environ.get('WELM_TILE_MODE', '')
+_welm_tile_logged = False
+_welm_last_block_logged = False
+_WELM_ROPE_QUANT = __import__('os').environ.get('WELM_ROPE_QUANT') == '1'
+_welm_rope_quant_logged = False
+_welm_rope_view_logged = False
+_WELM_SWA_GATHER = __import__('os').environ.get('WELM_SWA_GATHER') == '1'
+_welm_swa_logged = False
+_welm_paged_scales = {}
 
 
 def _welm_static_amax(ks, vs, device):
@@ -337,7 +347,8 @@ def _welm_hg():
 
 def _welm_fp8_paged_prefill(q, key_cache, value_cache, page_table, cu_seqlens_q,
                             seqused_k, max_seqlen_q, max_seqlen_k, scale, sinks,
-                            window_size=(-1, -1)):
+                            window_size=(-1, -1), destination=None, deferred=None, tiles=None, visible_pages=None,
+                            query_quant=None):
     """fp8 prefix prefill on the legacy layout: gather this batch's KV pages,
     quantize per-tensor (valid tokens only) to bshd e4m3 pages, run the fa_src
     fp8 d256 prefix-prefill kernel. Output bf16 [T, H, D]."""
@@ -345,6 +356,9 @@ def _welm_fp8_paged_prefill(q, key_cache, value_cache, page_table, cu_seqlens_q,
     B = seqused_k.shape[0]
     HK, Pg, D = key_cache.shape[1], key_cache.shape[2], key_cache.shape[3]
     maxp = min(page_table.shape[1], (int(max_seqlen_k) + Pg - 1) // Pg)
+    cached_scales = None
+    ck = key_cache.data_ptr()
+    calibration = _WELM_QK_C.get(ck)
     if key_cache.dtype == torch.float8_e4m3fn:
         # fp8 KV cache: gather the pages as-is with the static per-layer scales
         from sglang.srt.layers.attention import welm_kv_fp8
@@ -352,10 +366,15 @@ def _welm_fp8_paged_prefill(q, key_cache, value_cache, page_table, cu_seqlens_q,
         kvq = _welm_kvq()
         ksf, vsf = welm_kv_fp8.scales_for(key_cache)
         welm_kv_fp8.trace("fp8_paged_prefill", q.shape, ksf, vsf)
-        k8, v8 = kvq.gather_kv_fp8(key_cache, value_cache, page_table, maxp)
+        k8, v8 = kvq.gather_kv_fp8(key_cache, value_cache, page_table, maxp, visible_pages)
         amax = _welm_static_amax(ksf, vsf, q.device)
-        ks = amax[0:1] / 448.0
-        vs = amax[1:2] / 448.0
+        if _WELM_FAST_PAGED:
+            cached_scales = _welm_paged_scales.get((ck, ksf, vsf, calibration, q.device))
+        if cached_scales is None:
+            ks = amax[0:1] / 448.0
+            vs = amax[1:2] / 448.0
+        else:
+            ks, vs, qs, output_scale = cached_scales
     elif _WELM_FP8_TRITON:
         # fused gather + per-tensor e4m3 quant (welm_kvq.py)
         kvq = _welm_kvq()
@@ -372,21 +391,40 @@ def _welm_fp8_paged_prefill(q, key_cache, value_cache, page_table, cu_seqlens_q,
         vs = (vg.abs().masked_fill(~valid[:, :, None, :], 0).amax().float() / 448.0).clamp(min=1e-8)
         k8 = (kg.float() / ks).to(torch.float8_e4m3fn).permute(0, 2, 1, 3).contiguous()
         v8 = (vg.float() / vs).to(torch.float8_e4m3fn).permute(0, 3, 1, 2).contiguous()
-    bt = torch.arange(B * maxp, device=q.device, dtype=torch.int32).view(B, maxp)
+    if (getattr(hg, 'welm_linear_pages', False) and Pg == 64 and max_seqlen_q > 128
+            and maxp * Pg >= max_seqlen_k and k8.is_contiguous() and v8.is_contiguous()):
+        bt = torch.empty((B, 0), device=q.device, dtype=torch.int32)
+    else:
+        bt = torch.arange(B * maxp, device=q.device, dtype=torch.int32).view(B, maxp)
     # Host-side q*k descale C, calibrated once per layer (keyed by its KV buffer):
     # quantize q against C/ks on device so softmax_scale*C is a host constant
     # and no per-call sync is needed. q8 headroom = margin, clamped.
-    ck = key_cache.data_ptr()
-    C = _WELM_QK_C.get(ck)
+    C = calibration
     if C is None:
         C = float((q.abs().amax().float() / 448.0 * ks.view(-1)[0]).item()) * _WELM_QK_MARGIN
         _WELM_QK_C[ck] = C
-    qs = C / ks.view(1)
-    if _WELM_FP8_TRITON or key_cache.dtype == torch.float8_e4m3fn:
+    if cached_scales is None:
+        qs = C / ks.view(1)
+        output_scale = vs.to(torch.bfloat16)
+        if _WELM_FAST_PAGED and key_cache.dtype == torch.float8_e4m3fn:
+            _welm_paged_scales[(ck, ksf, vsf, C, q.device)] = ks, vs, qs, output_scale
+    if (query_quant is not None and key_cache.dtype == torch.float8_e4m3fn
+            and query_quant[0] == q.data_ptr() and query_quant[1][1] is amax and query_quant[1][2] == C):
+        global _welm_rope_quant_logged
+        q8 = query_quant[1][0][:q.shape[0]].view_as(q)
+        global _welm_rope_view_logged
+        if not _welm_rope_view_logged and not q.is_contiguous():
+            print('WeLM strided FP8 prefill active', q.shape[0], flush=True)
+            _welm_rope_view_logged = True
+        if not _welm_rope_quant_logged:
+            print('WeLM rope quant active', q.shape[0], flush=True)
+            _welm_rope_quant_logged = True
+    elif _WELM_FP8_TRITON or key_cache.dtype == torch.float8_e4m3fn:
         q8 = kvq.quant_q(q, amax, C)
     else:
         q8 = (q.float() / qs).clamp_(-448.0, 448.0).to(torch.float8_e4m3fn)
-    out = torch.empty(q.shape, device=q.device, dtype=torch.bfloat16)
+    direct = deferred is not None and destination is not None and destination.is_contiguous() and destination.dtype == torch.bfloat16
+    out = destination if direct else torch.empty(q.shape, device=q.device, dtype=torch.bfloat16)
     # Sliding window: the kernel only applies a window in its non-causal
     # "local" mode (left > 0, right = 0 is causal-local, bottom-right aligned).
     local = window_size is not None and window_size[0] > 0
@@ -396,19 +434,26 @@ def _welm_fp8_paged_prefill(q, key_cache, value_cache, page_table, cu_seqlens_q,
         int(window_size[0]) if local else -1, 0 if local else -1,
         0.0, False, 1, qs.view(1), ks.view(1), vs.view(1),
         None if sinks is None else sinks.to(torch.bfloat16).contiguous(), True,
+        *([tiles] if tiles is not None and bt.shape[1] == 0 else []),
     )
     # fa_src is built with FP8_NO_SCALES: descale ptrs are ignored, so q*k
     # descale is folded into softmax_scale above and v descale applied here.
-    return out.mul_(vs.to(out.dtype))
+    if direct:
+        deferred.extend((output_scale, out.shape[0]))
+        return out
+    if destination is not None:
+        return torch.mul(out, output_scale, out=destination)
+    return out.mul_(output_scale)
 
 
 def _welm_fp8_prefill(q, key_cache, value_cache, page_table, cu_seqlens_q,
                       seqused_k, max_seqlen_q, max_seqlen_k, scale, sinks, total_k,
-                      window_size=(-1, -1)):
+                      window_size=(-1, -1), destination=None, deferred=None, tiles=None, visible_pages=None,
+                      query_quant=None):
     if _WELM_FP8_PAGED:
         return _welm_fp8_paged_prefill(q, key_cache, value_cache, page_table, cu_seqlens_q,
                                        seqused_k, max_seqlen_q, max_seqlen_k, scale, sinks,
-                                       window_size)
+                                       window_size, destination, deferred, tiles, visible_pages, query_quant)
     """Prefill attention with the FA HG fp8 d256 varlen kernel (~2x the bf16
     paged kernel): gather the legacy-layout paged KV to contiguous bf16, then
     per-tensor dynamic e4m3 for q/k/v. Output bf16 [T, H, D]."""
@@ -1635,7 +1680,11 @@ class FlashAttentionBackend(AttentionBackend):
             dec_pt = dec_pt.repeat_interleave(spec_k, dim=0)
             offs = torch.arange(1 - spec_k, 1, device=dec_cs.device, dtype=torch.int32)
             dec_cs = (dec_cs.to(torch.int32).view(-1, 1) + offs).clamp_(min=1).view(-1)
-        q2 = q.contiguous().view(-1, H, D)
+        packed = getattr(forward_batch, 'welm_query_quant', None) if _WELM_ROPE_QUANT else None
+        if _WELM_FP8_PAGED and packed is not None and packed[0] == q.data_ptr() and q.stride(-1) == 1:
+            q2 = q.view(-1, H, D)
+        else:
+            q2 = q.contiguous().view(-1, H, D)
         t_pre = q2.shape[0] - n_dec
         if out is None:
             out = torch.empty(
@@ -1652,17 +1701,72 @@ class FlashAttentionBackend(AttentionBackend):
             total_k = int(seq_lens_cpu[:n_pre].sum()) if seq_lens_cpu is not None else None
             pre8 = None
             if _welm_fp8_prefill_ok(q2, key_cache, window_size, total_k):
+                prefill_max = metadata.max_seq_len_k or page_table.shape[1] * self.page_size
+                destination = None
+                if _WELM_FAST_PAGED and _WELM_FP8_PAGED and _WELM_FP8_PREFILL_CHECK[0] <= 0:
+                    destination = out[:t_pre]
+                    if host is not None:
+                        prefill_max = max(host[1])
+                tiles = None
+                visible_pages = None
+                if (_WELM_TILE_MODE and host is not None and destination is not None
+                        and max_seqlen_q > 128 and sum(host[0]) == t_pre and max(host[0]) <= max_seqlen_q
+                        and getattr(_welm_hg(), 'welm_tile_schedule', False)):
+                    global _welm_tile_logged
+                    from welm_tiles import tile_order
+                    cached = getattr(forward_batch, 'welm_prefill_tiles', None)
+                    if cached is None or cached[0] != host:
+                        cached = (host, tile_order(*host, q.device, _WELM_TILE_MODE))
+                        forward_batch.welm_prefill_tiles = cached
+                    tiles = cached[1]
+                    if (getattr(forward_batch, 'welm_last_block', False) and spec_k == 1
+                            and min(host[0]) > 0 and destination.is_contiguous()
+                            and destination.dtype == torch.bfloat16
+                            and getattr(forward_batch, 'welm_gate_descale', None) is not None):
+                        global _welm_last_block_logged
+                        from welm_tiles import last_blocks
+                        tiles = last_blocks(host[0], q.device)
+                        destination.zero_()
+                        if not _welm_last_block_logged:
+                            print('WeLM last block active', cached[1].shape[0], tiles.shape[0], flush=True)
+                            _welm_last_block_logged = True
+                    if (_WELM_SWA_GATHER and window_size[0] in (511, 512)
+                            and key_cache.dtype == torch.float8_e4m3fn and key_cache.shape[1:] == (1, 64, 256)
+                            and 640 <= n_pre * ((prefill_max + 63) // 64)
+                            and page_table.shape[1] * 64 >= prefill_max):
+                        global _welm_swa_logged
+                        from welm_tiles import visible_kv_pages
+                        page_cache = getattr(forward_batch, 'welm_swa_pages', None)
+                        if page_cache is None or page_cache[:2] != (host, window_size[0]):
+                            visible = visible_kv_pages(*host, window_size[0], q.device)
+                            page_cache = (host, window_size[0], visible)
+                            forward_batch.welm_swa_pages = page_cache
+                        visible_pages = page_cache[2]
+                        if not _welm_swa_logged:
+                            print('WeLM SWA gather active', visible_pages.numel(), flush=True)
+                            _welm_swa_logged = True
+                    if not _welm_tile_logged:
+                        print('WeLM tile schedule active', _WELM_TILE_MODE, tiles.shape[0], flush=True)
+                        _welm_tile_logged = True
                 pre8 = _welm_fp8_prefill(
                     q2[:t_pre], key_cache, value_cache, page_table[:n_pre],
                     cu_seqlens_q[: n_pre + 1], cache_seqlens[:n_pre], max_seqlen_q,
-                    metadata.max_seq_len_k or page_table.shape[1] * self.page_size,
-                    layer.scaling, sinks, total_k, window_size,
+                    prefill_max, layer.scaling, sinks, total_k, window_size, destination,
+                    getattr(forward_batch, 'welm_gate_descale', None), tiles, visible_pages,
+                    packed,
                 )
+                if (_WELM_ROPE_QUANT and _WELM_FP8_PAGED and key_cache.dtype == torch.float8_e4m3fn
+                        and getattr(layer, 'welm_query_scales', None) is None):
+                    from sglang.srt.layers.attention import welm_kv_fp8
+                    calibration = _WELM_QK_C.get(key_cache.data_ptr())
+                    if calibration:
+                        scales = welm_kv_fp8.scales_for(key_cache)
+                        layer.welm_query_scales = (_welm_static_amax(*scales, q.device), calibration)
             if pre8 is not None and _WELM_FP8_PREFILL_CHECK[0] <= 0:
                 pre = pre8
             else:
               pre = vllm_flash_attn_varlen_func(
-                q=q2[:t_pre],
+                q=q2[:t_pre].contiguous(),
                 k=key_cache,
                 v=value_cache,
                 cu_seqlens_q=cu_seqlens_q[: n_pre + 1],
@@ -1694,6 +1798,7 @@ class FlashAttentionBackend(AttentionBackend):
                   print(f"WELM_FP8_PREFILL_CHECK layer {layer.layer_id} t={t_pre} k={total_k} relerr={err:.4f}", flush=True)
             if pre.data_ptr() != out.data_ptr():
                 out[:t_pre].copy_(pre.view(t_pre, H, layer.v_head_dim))
+        q_dec = q2[t_pre:].contiguous()
         dedup = None
         _welm_dedup_note("mixed:enter")
         if _WELM_DEDUP_MIXED:
@@ -1704,7 +1809,6 @@ class FlashAttentionBackend(AttentionBackend):
             # extend batches are not prescaled (WELM_Q_PRESCALED is decode
             # only); fold a non-default softmax scale (yarn mscale) into the
             # few decode rows here instead.
-            q_dec = q2[t_pre:]
             q_ratio = layer.scaling / layer.head_dim**-0.5
             dedup = _welm_dedup_decode_state(
                 forward_batch, q_dec, key_cache, dec_pt,
@@ -1721,7 +1825,7 @@ class FlashAttentionBackend(AttentionBackend):
             )
             return out
         dec = vllm_flash_attn_with_kvcache(
-            q=q2[t_pre:].unsqueeze(1),
+            q=q_dec.unsqueeze(1),
             k_cache=key_cache,
             v_cache=value_cache,
             page_table=dec_pt,
@@ -2139,12 +2243,18 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size, forward_batch.seq_lens_sum,
                 )
             ):
-                _q3 = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                packed = getattr(forward_batch, 'welm_query_quant', None) if _WELM_ROPE_QUANT else None
+                if (_WELM_FP8_PAGED and packed is not None and packed[0] == q.data_ptr()
+                        and not q.is_contiguous() and q.stride(-1) == 1 and _WELM_FP8_PREFILL_CHECK[0] <= 0):
+                    _q3 = q.view(-1, layer.tp_q_head_num, layer.head_dim)
+                else:
+                    packed = None
+                    _q3 = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
                 _mk = metadata.max_seq_len_k or page_table.shape[1] * self.page_size
                 result = _welm_fp8_prefill(
                     _q3, key_cache, value_cache, page_table, cu_seqlens_q, cache_seqlens,
                     max_seqlen_q, _mk, layer.scaling, kwargs.get("sinks"),
-                    forward_batch.seq_lens_sum, window_size,
+                    forward_batch.seq_lens_sum, window_size, query_quant=packed,
                 )
                 if _WELM_FP8_PREFILL_CHECK[0] > 0:
                     _WELM_FP8_PREFILL_CHECK[0] -= 1

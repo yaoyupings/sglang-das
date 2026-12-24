@@ -8,9 +8,14 @@ libwelm_hip_dec.so is not tracked (git-ignored); build it on the target machine 
 `bash welm_hip_dec_build.sh` (needs /opt/dtk hipcc; builds gfx938 + gfx936).
 On gfx936 only bf16 KV works: the fp8 kernels need gfx938 and their launches return -2."""
 import ctypes, os
+from functools import lru_cache
 import torch, triton
 
 _LIB = None
+_SWA_LIB = None
+_SWA_PATH = os.environ.get('WELM_DEC_SWA_LIB')
+_FULL_LIB = None
+_FULL_PATH = os.environ.get('WELM_DEC_FULL_LIB')
 _LOG2E = 1.4426950408889634
 _P, _I, _L = ctypes.c_void_p, ctypes.c_int, ctypes.c_long
 
@@ -59,7 +64,20 @@ def hip_decode(q, k_cache, v_cache, block_table, seq_lens, softmax_scale, max_co
     mid_lse = torch.empty((B, H, gs), dtype=torch.float32, device=q.device)
     if out is None:
         out = torch.empty_like(q)
-    r = _lib().welm_dec_partial_launch(
+    global _SWA_LIB, _FULL_LIB
+    if _SWA_PATH and kv8 and window_left == 511 and cp == 4:
+        if _SWA_LIB is None:
+            _SWA_LIB = ctypes.CDLL(_SWA_PATH)
+            print('WeLM decode SWA active', _SWA_PATH, flush=True)
+        library = _SWA_LIB
+    elif _FULL_PATH and kv8 and window_left == -1 and cp == 8:
+        if _FULL_LIB is None:
+            _FULL_LIB = ctypes.CDLL(_FULL_PATH)
+            print('WeLM decode full active', _FULL_PATH, flush=True)
+        library = _FULL_LIB
+    else:
+        library = _lib()
+    r = library.welm_dec_partial_launch(
         _I(3 if kv8 else 0), _I(cp), _I(B * KVH), _I(gs), _P(q.data_ptr()), _P(k_cache.data_ptr()), _P(v_cache.data_ptr()),
         _P(block_table.data_ptr()), _P(seq_lens.data_ptr()), _P(mid_o.data_ptr()), _P(mid_lse.data_ptr()),
         ctypes.c_float(softmax_scale * ks * f8 * _LOG2E),
@@ -71,7 +89,7 @@ def hip_decode(q, k_cache, v_cache, block_table, seq_lens, softmax_scale, max_co
         raise RuntimeError(f"welm_hip_dec launch failed: {r}")
     if out.dtype == torch.bfloat16 and out.stride(2) == 1:
         sk = 0 if sinks is None else (1 if sinks.dtype == torch.bfloat16 else 2)
-        r = _lib().welm_dec_reduce_launch(
+        r = library.welm_dec_reduce_launch(
             _I(B), _I(H), _P(mid_o.data_ptr()), _P(mid_lse.data_ptr()), _P(seq_lens.data_ptr()),
             _P(sinks.data_ptr() if sinks is not None else 0), _I(sk), _P(out.data_ptr()),
             _L(mid_o.stride(0)), _L(mid_o.stride(1)), _L(mid_o.stride(2)), _L(mid_lse.stride(0)), _L(mid_lse.stride(1)),
@@ -92,6 +110,20 @@ def hip_decode(q, k_cache, v_cache, block_table, seq_lens, softmax_scale, max_co
 
         sigmoid_mul_strided_(gate, out.view(B, H * D), H)
     return out
+
+
+@lru_cache(maxsize=1)
+def _prefix_launch():
+    path = os.environ.get('WELM_DEC_PREFIX_LIB')
+    library = ctypes.CDLL(path) if path else _lib()
+    private_storage = getattr(library, 'welm_pfx_private_q_lds', None)
+    if os.environ.get('WELM_PFX_V2', '1') != '0' and private_storage and private_storage() == 1:
+        launcher = library.welm_pfx_partial_launch_v2
+    else:
+        launcher = library.welm_pfx_partial_launch
+    launcher.restype = ctypes.c_int
+    print('WeLM prefix attention:', launcher.__name__, library._name, flush=True)
+    return launcher
 
 
 def hip_prefix(q, k_cache, v_cache, block_table, seqused_k, cu_seqlens_q, max_seqlen_q, softmax_scale,
@@ -115,8 +147,7 @@ def hip_prefix(q, k_cache, v_cache, block_table, seqused_k, cu_seqlens_q, max_se
     mid_lse = torch.empty((total_q, H, num_splits), dtype=torch.float32, device=q.device)
     if out is None:
         out = torch.empty_like(q)
-    _v2 = os.environ.get("WELM_PFX_V2", "1") != "0" and hasattr(_lib(), "welm_pfx_partial_launch_v2")
-    _launch = _lib().welm_pfx_partial_launch_v2 if _v2 else _lib().welm_pfx_partial_launch
+    _launch = _prefix_launch()
     r = _launch(
         _I(bs * KVH), _I(row_tiles), _I(num_splits), _P(q.data_ptr()), _P(k8.data_ptr()), _P(v8.data_ptr()),
         _P(block_table.data_ptr()), _P(seqused_k.data_ptr()), _P(cu_seqlens_q.data_ptr()),

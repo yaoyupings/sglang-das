@@ -11,6 +11,9 @@ out="${1:-$here}"
 HIPCC="${HIPCC:-/opt/dtk/bin/hipcc}"
 archs=()
 for a in ${GFX_ARCHS:-gfx938 gfx936}; do archs+=(--offload-arch="$a"); done
+if [[ ${WELM_PIPELINE_KEYS:-0} == 1 ]]; then
+    archs+=(-DWELM_PIPELINE_KEYS)
+fi
 "$HIPCC" -shared -fPIC -O3 -std=c++17 "${archs[@]}" -fno-gpu-rdc \
     -o "$out/libwelm_hip_dec.so" "$here/welm_hip_dec.hip"
 echo "built $out/libwelm_hip_dec.so"

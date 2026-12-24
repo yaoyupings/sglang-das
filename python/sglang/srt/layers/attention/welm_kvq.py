@@ -75,9 +75,12 @@ def quant_q(q, amax, C):
 
 
 @triton.jit
-def _gather_fp8_kernel(kc, vc, pt, k8, v8, maxp, pt_stride, HK: tl.constexpr, P: tl.constexpr, D: tl.constexpr):
+def _gather_fp8_kernel(kc, vc, pt, k8, v8, maxp, pt_stride, HK: tl.constexpr, P: tl.constexpr, D: tl.constexpr,
+                       visible_pages=None):
     # fp8 legacy pages -> bshd pages, no requantization
     m = tl.program_id(0); h = tl.program_id(1)
+    if visible_pages is not None:
+        m = tl.load(visible_pages + m)
     b = m // maxp; j = m % maxp
     page = tl.load(pt + b * pt_stride + j).to(tl.int64)
     t = tl.arange(0, P); d = tl.arange(0, D)
@@ -88,7 +91,7 @@ def _gather_fp8_kernel(kc, vc, pt, k8, v8, maxp, pt_stride, HK: tl.constexpr, P:
     tl.store(v8 + ((m64 * P + t[None, :]) * HK + h) * D + d[:, None], vt)
 
 
-def gather_kv_fp8(key_cache, value_cache, page_table, maxp):
+def gather_kv_fp8(key_cache, value_cache, page_table, maxp, visible_pages=None):
     """fp8 key_cache [NP, HK, P, D] / value_cache [NP, HK, D, P] -> k8, v8 [B*maxp, P, HK, D]."""
     NP, HK, P, D = key_cache.shape
     B = page_table.shape[0]
@@ -96,5 +99,7 @@ def gather_kv_fp8(key_cache, value_cache, page_table, maxp):
     k8 = torch.empty((M, P, HK, D), device=key_cache.device, dtype=torch.float8_e4m3fn)
     v8 = torch.empty_like(k8)
     pt = page_table if page_table.stride(1) == 1 else page_table.contiguous()
-    _gather_fp8_kernel[(M, HK)](key_cache, value_cache, pt, k8, v8, maxp, pt.stride(0), HK=HK, P=P, D=D, num_warps=8)
+    blocks = M if visible_pages is None else visible_pages.numel()
+    _gather_fp8_kernel[(blocks, HK)](key_cache, value_cache, pt, k8, v8, maxp, pt.stride(0), HK=HK, P=P, D=D,
+                                    visible_pages=visible_pages, num_warps=8)
     return k8, v8

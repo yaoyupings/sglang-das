@@ -14,6 +14,7 @@ import triton.language as tl
 # Router GEMV + top-k: used up to this many tokens; above it the original
 # persistent-matmul router is faster.
 WELM_FAST_ROUTER_MAX_M = int(os.environ.get("WELM_FAST_ROUTER_MAX_M", str(1 << 30)))
+_WELM_ROUTER_MAX32 = os.environ.get('WELM_ROUTER_MAX32') == '1'
 
 
 # ---------------------------------------------------------------------------
@@ -71,6 +72,7 @@ def _welm_router_topk_kernel(
     TOPK: tl.constexpr,
     WRITE_SCORES: tl.constexpr,
     SHARED_ID: tl.constexpr = -1,
+    MAX32: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     OUT_K: tl.constexpr = TOPK + (1 if SHARED_ID >= 0 else 0)
@@ -100,9 +102,9 @@ def _welm_router_topk_kernel(
     tie_rank = lane_idx * (N // 32) + local_idx
 
     bits = routing.to(tl.int32, bitcast=True)
-    ordered = tl.where(bits >= 0, bits, bits ^ 0x7FFFFFFF).to(tl.int64)
-    low = ((N - 1 - tie_rank) * N + offs).to(tl.int64)
-    key = (ordered << 32) | low
+    ordered = tl.where(bits >= 0, bits, bits ^ 0x7FFFFFFF)
+    low = (N - 1 - tie_rank) * N + offs
+    key = (ordered.to(tl.int64) << 32) | low.to(tl.int64)
     neg: tl.constexpr = -9223372036854775807 - 1
     # Select ids first; gather their weights (sigmoid of the summed partial
     # logits, recomputed for the TOPK ids only) after the loop.
@@ -110,15 +112,23 @@ def _welm_router_topk_kernel(
     kk = tl.arange(0, KPAD)
     ids = tl.zeros((KPAD,), dtype=tl.int32)
     for k in tl.static_range(TOPK):
-        best = tl.max(key, axis=0)
-        idx = (best & (N - 1)).to(tl.int32)
+        if MAX32:
+            highest = tl.max(ordered, axis=0)
+            idx = tl.max(tl.where(ordered == highest, low, -1), axis=0) & (N - 1)
+            ordered = tl.where(offs == idx, -2147483648, ordered)
+        else:
+            best = tl.max(key, axis=0)
+            idx = (best & (N - 1)).to(tl.int32)
+            key = tl.where(offs == idx, neg, key)
         ids = tl.where(kk == k, idx, ids)
-        key = tl.where(offs == idx, neg, key)
-    lg = tl.zeros((KPAD,), dtype=tl.float32)
-    for s in tl.static_range(SPLIT_K):
-        lg += tl.load(part_ptr + (s * M + row).to(tl.int64) * N + ids)
-    w = 1.0 / (1.0 + tl.exp(-lg))
-    w = tl.where(w == w, w, -float("inf"))
+    if MAX32:
+        w = tl.gather(scores, ids, axis=0)
+    else:
+        lg = tl.zeros((KPAD,), dtype=tl.float32)
+        for s in tl.static_range(SPLIT_K):
+            lg += tl.load(part_ptr + (s * M + row).to(tl.int64) * N + ids)
+        w = 1.0 / (1.0 + tl.exp(-lg))
+        w = tl.where(w == w, w, -float("inf"))
     m = kk < TOPK
     tl.store(topk_weights_ptr + row * OUT_K + kk, w, mask=m)
     tl.store(topk_ids_ptr + row * OUT_K + kk, ids.to(topk_ids_ptr.dtype.element_ty), mask=m)
@@ -134,6 +144,8 @@ def welm_fast_router_topk(
     topk: int,
     write_scores: bool = False,
     shared_expert_id: int = -1,
+    ids_dtype: torch.dtype = torch.int64,
+    prefill_order: bool = False,
 ):
     """sigmoid(x @ W^T) -> biased top-k. Returns (topk_weights, topk_ids, scores).
 
@@ -143,7 +155,9 @@ def welm_fast_router_topk(
     N = weight_bf16.shape[0]
     assert N & (N - 1) == 0 and N % 32 == 0
     # Tuned on BW1101 (K=2048, N=512).
-    if M <= 16:
+    if prefill_order:
+        BLOCK_M, BLOCK_N, BLOCK_K, split_k, nw = 128, 128, 64, 1, 4
+    elif M <= 16:
         BLOCK_M, BLOCK_N, BLOCK_K, split_k, nw = 16, 32, 128, 16, 1
     elif M <= 64:
         BLOCK_M, BLOCK_N, BLOCK_K, split_k, nw = 16, 64, 64, 8, 1
@@ -182,7 +196,8 @@ def welm_fast_router_topk(
         )
     out_k = topk + (1 if shared_expert_id >= 0 else 0)
     topk_weights = torch.empty((M, out_k), dtype=torch.float32, device=x.device)
-    topk_ids = torch.empty((M, out_k), dtype=torch.int64, device=x.device)
+    assert ids_dtype in (torch.int32, torch.int64)
+    topk_ids = torch.empty((M, out_k), dtype=ids_dtype, device=x.device)
     scores = (
         torch.empty((M, N), dtype=torch.float32, device=x.device)
         if write_scores
@@ -200,6 +215,7 @@ def welm_fast_router_topk(
         TOPK=topk,
         WRITE_SCORES=write_scores,
         SHARED_ID=shared_expert_id,
+        MAX32=_WELM_ROUTER_MAX32 and N == 512 and topk == 10,
         num_warps=1,
     )
     return topk_weights, topk_ids, (scores if write_scores else None)
@@ -249,6 +265,10 @@ def _welm_qk_norm_rope_kernel(
     v_inv=1.0,
     QUANT_KV: tl.constexpr = False,
     ROW_DIV: tl.constexpr = 1,
+    q8_ptr=None,
+    q8_amax=None,
+    q8_cinv=1.0,
+    SPLIT_QUERY: tl.constexpr = False,
 ):
     t = tl.program_id(0)
     HALF: tl.constexpr = ROPE_DIM // 2
@@ -263,6 +283,8 @@ def _welm_qk_norm_rope_kernel(
     # ---- k ----
     kh = tl.arange(0, KH_B)
     kmask = kh[:, None] < KH
+    if SPLIT_QUERY:
+        kmask = kmask & (tl.program_id(1) == 0)
     # ROW_DIV: the fused qkvg row stride (e.g. 3596) is a multiple of 4 but
     # not of 16, so Triton cannot specialise it; without the hint the row
     # loads are scalarised (~3.5x slower at prefill sizes).
@@ -307,6 +329,8 @@ def _welm_qk_norm_rope_kernel(
 
     # ---- q ----
     qh = tl.arange(0, QH_B)
+    if SPLIT_QUERY:
+        qh = qh + tl.program_id(1) * QH_B
     qmask = qh[:, None] < QH
     qbase = q_ptr + tl.multiple_of(t.to(tl.int64) * q_stride, ROW_DIV) + qh[:, None] * HEAD_DIM
     q1 = tl.load(qbase + NOPE + dh[None, :], mask=qmask, other=0.0).to(tl.float32)
@@ -328,8 +352,19 @@ def _welm_qk_norm_rope_kernel(
     elif Q_OUT:
         qn = tl.load(qbase + d[None, :], mask=nmask, other=0.0)
         tl.store(dst + d[None, :], qn, mask=nmask)
+    elif q8_ptr is not None:
+        qn = tl.load(qbase + d[None, :], mask=nmask, other=0.0)
     tl.store(dst + NOPE + dh[None, :], r1, mask=qmask)
     tl.store(dst + NOPE + HALF + dh[None, :], r2, mask=qmask)
+    if q8_ptr is not None:
+        factor = tl.load(q8_amax) / 448.0 * q8_cinv
+        packed = q8_ptr + t * (QH * HEAD_DIM) + qh[:, None] * HEAD_DIM
+        plain = tl.minimum(tl.maximum(qn.to(tl.float32) * factor, -448.), 448.)
+        first = tl.minimum(tl.maximum(r1.to(tl.float32) * factor, -448.), 448.)
+        second = tl.minimum(tl.maximum(r2.to(tl.float32) * factor, -448.), 448.)
+        tl.store(packed + d[None, :], plain.to(tl.float8e4nv), mask=nmask)
+        tl.store(packed + NOPE + dh[None, :], first.to(tl.float8e4nv), mask=qmask)
+        tl.store(packed + NOPE + HALF + dh[None, :], second.to(tl.float8e4nv), mask=qmask)
 
 
 def _row_div(*ts):
@@ -353,6 +388,9 @@ def welm_qk_norm_rope(
     q_scale: float = 1.0,
     return_q: bool = False,
     kv_store=None,
+    query_quant=None,
+    rope_warps=4,
+    query_block=None,
 ):
     """q, k: (T, heads*head_dim) row views. Returns k_out (T, kv_heads*head_dim),
     contiguous; q is updated in place, or with ``return_q`` written to a new
@@ -366,6 +404,9 @@ def welm_qk_norm_rope(
     qh = q.shape[1] // head_dim
     kh = k.shape[1] // head_dim
     assert q.stride(1) == 1 and k.stride(1) == 1
+    if query_quant is not None:
+        assert q_scale == 1.0 and query_quant[0].is_contiguous()
+        assert query_quant[0].shape == q.shape and query_quant[0].dtype == torch.float8_e4m3fn
     if kv_store is not None:
         v, k_cache, v_cache, loc = kv_store[:4]
         kv_scales = kv_store[4] if len(kv_store) > 4 else None
@@ -382,7 +423,10 @@ def welm_qk_norm_rope(
     )
     if T == 0:
         return (k_out, q_out) if return_q else k_out
-    _welm_qk_norm_rope_kernel[(T,)](
+    if query_block is not None:
+        assert query_block in (2, 4, 8) and kv_store is not None and return_q and query_quant is None
+    grid = (T,) if query_block is None else (T, triton.cdiv(qh, query_block))
+    _welm_qk_norm_rope_kernel[grid](
         q,
         k,
         k_out,
@@ -396,8 +440,9 @@ def welm_qk_norm_rope(
         q_scale,
         QH=qh,
         KH=kh,
-        QH_B=triton.next_power_of_2(qh),
-        KH_B=max(2, triton.next_power_of_2(kh)),
+        QH_B=query_block or triton.next_power_of_2(qh),
+        SPLIT_QUERY=query_block is not None,
+        KH_B=1 if rope_warps == 2 and kh == 1 else max(2, triton.next_power_of_2(kh)),
         HEAD_DIM=head_dim,
         ROPE_DIM=rope_dim,
         HAS_K_NORM=k_gamma is not None,
@@ -415,7 +460,10 @@ def welm_qk_norm_rope(
         v_inv=1.0 / kv_scales[1] if kv_store is not None and kv_scales is not None else 1.0,
         QUANT_KV=kv_store is not None and kv_scales is not None,
         ROW_DIV=_row_div(q, k, *(kv_store[:1] if kv_store is not None else ())),
-        num_warps=4,
+        q8_ptr=query_quant[0] if query_quant is not None else None,
+        q8_amax=query_quant[1] if query_quant is not None else None,
+        q8_cinv=1.0 / query_quant[2] if query_quant is not None else 1.0,
+        num_warps=rope_warps,
     )
     return (k_out, q_out) if return_q else k_out
 
@@ -495,6 +543,10 @@ def _welm_hcu_store_kv_tiled_kernel(
 
 
 _WELM_STORE_KV_TILED_MIN_T = int(os.environ.get("WELM_STORE_KV_TILED_MIN_T", "256"))
+_WELM_PAGE_STORE = os.environ.get('WELM_PAGE_STORE') == '1'
+_page_store_logged = False
+if _WELM_PAGE_STORE:
+    from welm_page_store import page_store
 
 
 def welm_hcu_store_kv(cache_k, cache_v, k_buffer, v_buffer, loc, kv_scales=None):
@@ -508,6 +560,22 @@ def welm_hcu_store_kv(cache_k, cache_v, k_buffer, v_buffer, loc, kv_scales=None)
     ck = cache_k.view(cache_k.shape[0], H, D)
     cv = cache_v.view(cache_v.shape[0], H, DV)
     assert ck.stride(2) == 1 and cv.stride(2) == 1
+    if (
+        _WELM_PAGE_STORE and 4096 <= T <= 65536 and kv_scales is not None
+        and (H, P, D, DV) == (1, 64, 256, 256)
+        and ck.shape[0] == cv.shape[0] == T and ck.is_contiguous()
+        and cv.stride(0) in (3596, 4108, 3648, 4160) and ck.dtype == cv.dtype == torch.bfloat16
+        and loc.ndim == 1 and loc.is_contiguous() and loc.dtype in (torch.int32, torch.int64)
+        and k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn
+        and k_buffer.is_contiguous() and v_buffer.is_contiguous() and v_buffer.shape[-1] == P
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        global _page_store_logged
+        page_store(ck, cv, k_buffer, v_buffer, loc, kv_scales)
+        if not _page_store_logged:
+            _page_store_logged = True
+            print('WeLM page store active', T, cv.stride(0), flush=True)
+        return
     if 0 < _WELM_STORE_KV_TILED_MIN_T <= T and ck.stride(1) % 4 == 0 and cv.stride(1) % 4 == 0:
         BT = 32
         _welm_hcu_store_kv_tiled_kernel[(triton.cdiv(T, BT), H)](

@@ -215,9 +215,10 @@ def _supported(x, res, *gammas):
             and res.shape == x.shape and all(g.dtype == torch.bfloat16 and g.is_contiguous() for g in gammas))
 
 
-def ar_norm_after_attn(x, residual, onorm_w, rnorm_w, eps, quant_out=None):
+def ar_norm_after_attn(x, residual, onorm_w, rnorm_w, eps, quant_out=None, out=None):
     """Fused AR + mmq_style_norm_after_attn; x is the local pool view. Returns (out, res_out, fp32_out)."""
-    out = torch.empty_like(x)
+    if out is None:
+        out = torch.empty_like(x)
     res_out = torch.empty_like(x, dtype=torch.float32)
     f32 = torch.empty_like(x, dtype=torch.float32)
     xq, xs = quant_out if quant_out is not None else (None, None)

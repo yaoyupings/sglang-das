@@ -1,3 +1,4 @@
+import os
 from typing import Optional
 
 import torch
@@ -18,6 +19,9 @@ except ImportError:
 
 from sglang.kernels.ops.attention.rope import FusedSetKVBufferArg
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding
+
+_WELM_NORM_GRID = os.environ.get('WELM_NORM_GRID') == '1'
+_norm_grid_logged = False
 
 
 def _get_num_sms(multiplier: int = 1) -> int:
@@ -295,6 +299,7 @@ def mmq_style_norm_after_attn_kernel(
     xs_ptr=None,
     QUANT: tl.constexpr = False,
     FP8_MAX: tl.constexpr = 448.0,
+    AITER_QUANT: tl.constexpr = False,
 ):
     cols_offsets = tl.arange(0, BLOCK_SIZE)
     mask = cols_offsets < cols
@@ -311,13 +316,20 @@ def mmq_style_norm_after_attn_kernel(
         hs += residual
         rnorm_out, _ = _do_mmq_rms_norm(hs, rnorm_gamma, cols, eps)
         tl.store(residual_out_ptr + offsets, hs, mask=mask)
-        tl.store(fp32_out_ptr + offsets, rnorm_out, mask=mask)
+        if fp32_out_ptr is not None:
+            tl.store(fp32_out_ptr + offsets, rnorm_out, mask=mask)
         tl.store(output_ptr + offsets, rnorm_out.to(output_dtype), mask=mask)
         if QUANT:
             # Same numerics as fused_moe._per_token_quant_fp8 on the bf16 output.
             xb = rnorm_out.to(output_dtype).to(tl.float32)
-            sx = tl.maximum(tl.max(tl.where(mask, tl.abs(xb), 0.0)), 1e-10) / FP8_MAX
-            xq = tl.clamp(xb / sx, min=-FP8_MAX, max=FP8_MAX)
+            peak = tl.max(tl.where(mask, tl.abs(xb), 0.0))
+            if AITER_QUANT:
+                sx = peak * (1.0 / FP8_MAX)
+                sx = tl.where(sx == 0.0, 1.0, sx)
+                xq = xb * tl.math.div_rn(1.0, sx)
+            else:
+                sx = tl.maximum(peak, 1e-10) / FP8_MAX
+                xq = tl.clamp(xb / sx, min=-FP8_MAX, max=FP8_MAX)
             tl.store(xq_ptr + offsets, xq.to(xq_ptr.dtype.element_ty), mask=mask)
             tl.store(xs_ptr + row_id, sx)
 
@@ -329,7 +341,9 @@ def mmq_style_norm_after_attn(
     rnorm_weight: torch.Tensor,
     eps: float,
     quant_out: Optional[tuple] = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_fp32: bool = True,
+    aiter_quant: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """quant_out=(xq [rows, cols] fp8, xs [rows, 1] fp32) also writes the per-token fp8 quant of the output."""
     assert hidden_states.dim() == 2
     assert residual.dim() == 2
@@ -340,9 +354,18 @@ def mmq_style_norm_after_attn(
     rnorm_weight = rnorm_weight.contiguous()
     output = torch.empty_like(hidden_states)
     residual_out = torch.empty_like(hidden_states, dtype=torch.float32)
-    fp32_out = torch.empty_like(hidden_states, dtype=torch.float32)
+    fp32_out = torch.empty_like(hidden_states, dtype=torch.float32) if return_fp32 else None
     rows, cols = hidden_states.shape
-    num_sms = min(rows, _get_num_sms(multiplier=8))
+    if (_WELM_NORM_GRID and rows >= 4096 and cols == 2048 and aiter_quant
+            and quant_out is not None and not return_fp32 and hidden_states.dtype == torch.bfloat16
+            and residual.dtype == torch.float32 and not torch.cuda.is_current_stream_capturing()):
+        global _norm_grid_logged
+        num_sms = rows
+        if not _norm_grid_logged:
+            _norm_grid_logged = True
+            print('WeLM norm grid active', rows, flush=True)
+    else:
+        num_sms = min(rows, _get_num_sms(multiplier=8))
     block_size = triton.next_power_of_2(cols)
     mmq_style_norm_after_attn_kernel[(num_sms,)](
         hidden_states,
@@ -359,6 +382,7 @@ def mmq_style_norm_after_attn(
         block_size,
         *(quant_out if quant_out is not None else (None, None)),
         QUANT=quant_out is not None,
+        AITER_QUANT=aiter_quant,
     )
     return output, residual_out, fp32_out
 
