@@ -201,6 +201,10 @@ _WELM_DEDUP_DECODE = __import__("os").environ.get("WELM_DEDUP_DECODE", "true").l
 _WELM_DEDUP_MIN_BS = int(__import__("os").environ.get("WELM_DEDUP_MIN_BS", "4"))
 _WELM_DEDUP_FIRST_LAYER = None
 _WELM_DEDUP_MIXED = __import__("os").environ.get("WELM_DEDUP_MIXED", "true").lower() in ("1", "true")
+# Quantized-KV dedup is opt-in: at TP2 (H=12) the folded partial kernel needs
+# NH=H*MB <= 48 to stay out of the VGPR cliff, and even at MB=2 it costs
+# ~1.4x the plain decode launch on fp8 (see welm_dedup_decode.py).
+_WELM_DEDUP_FP8 = __import__("os").environ.get("WELM_DEDUP_FP8", "0") == "1"
 _WELM_DEDUP_DEBUG = __import__("collections").Counter() if __import__("os").environ.get("WELM_DEDUP_DEBUG") else None
 
 
@@ -234,16 +238,39 @@ def _welm_dedup_decode_state(
     if not (_WELM_DEDUP_MIN_BS <= B <= _dd.MAX_B) or B != page_table.shape[0]:
         _welm_dedup_note(f"{tag}:bs({B},{page_table.shape[0]})" if B >= _WELM_DEDUP_MIN_BS else tag + ":bs<min")
         return None
+    # Head count is whatever this TP rank owns: TP4 -> 6, TP2 -> 12.  The group
+    # size MB follows from the vendor fold limit (welm_dedup_decode._plan), so a
+    # wider rank keeps fewer rows per group instead of being excluded outright.
+    H = q.shape[1]
+    kvh = key_cache.shape[1] if key_cache.dim() == 4 else 0
     if (
         q.dtype != torch.bfloat16
-        or q.shape[1] != 6
         or q.shape[2] != 256
-        or key_cache.dim() != 4
-        or key_cache.shape[1] != 1
+        or kvh < 1
         or key_cache.shape[2] != 64
-        or key_cache.dtype != torch.bfloat16
+        or H % kvh
+        or not _dd.kv_dtype_ok(key_cache.dtype, q.device)
     ):
         _welm_dedup_note(f"{tag}:shape{tuple(q.shape[1:])}{tuple(key_cache.shape[1:])}")
+        return None
+    if _dd._plan(H, kvh)[0] < 2:
+        # MB=1 groups nothing; the partial round trip would only add work.
+        _welm_dedup_note(f"{tag}:fold(H={H},kvh={kvh})")
+        return None
+    if key_cache.dtype not in (torch.bfloat16, torch.float16) and not _WELM_DEDUP_FP8:
+        # Measured on the fp8 TP2 deployment (H=12, MB=5): partial kernel
+        # 1028us vs plain 267us per forward at B=32.  Opt-in until the kernel
+        # is fixed; use WELM_DEDUP_MB=2 with it (best measured, still a loss).
+        _welm_dedup_note(tag + ":kvfp8")
+        return None
+    if key_cache.dtype not in (torch.bfloat16, torch.float16) and (
+        getattr(layer, "k_scale", None) is not None
+        or getattr(layer, "v_scale", None) is not None
+    ):
+        # The partial kernel takes no descale argument: a non-bf16 cache must
+        # already hold the attention values themselves (scale 1.0). bf16 KV
+        # carries no scale, so this only ever rejects scaled quantized caches.
+        _welm_dedup_note(tag + ":kvscale")
         return None
     if not (mixed or _fi.WELM_Q_PRESCALED or abs(layer.scaling - 256**-0.5) < 1e-7):
         return None
@@ -260,9 +287,10 @@ def _welm_dedup_decode_state(
         _WELM_DEDUP_FIRST_LAYER = lid
         return _dd.prepare(
             page_table, cache_seqlens, page_table.shape[1] * key_cache.shape[2],
-            key_cache.shape[2], B,
+            key_cache.shape[2], B, H, kvh,
         )
-    return _dd.get_prepared(page_table.shape[1] * key_cache.shape[2], key_cache.shape[2], B, q.device)
+    return _dd.get_prepared(page_table.shape[1] * key_cache.shape[2], key_cache.shape[2], B,
+                            q.device, H, kvh)
 
 
 _WELM_FP8_PREFILL_MODE = __import__("os").environ.get("WELM_FP8_PREFILL_ATTN", "false").lower()
@@ -1621,9 +1649,24 @@ class FlashAttentionBackend(AttentionBackend):
         bs = cache_seqlens.shape[0]
         H, D = layer.tp_q_head_num, layer.head_dim
         q_dec = q.contiguous().view(bs * K, H, D)
-        pt = page_table.repeat_interleave(K, dim=0)
-        offs = torch.arange(1 - K, 1, device=cache_seqlens.device, dtype=torch.int32)
-        cs = (cache_seqlens.to(torch.int32).view(bs, 1) + offs).clamp_(min=1).view(-1)
+        shared = getattr(forward_batch, 'welm_verify_metadata', None)
+        if shared is not None:
+            metadata_key = (page_table, cache_seqlens, K)
+            cached = shared.get(metadata_key)
+        else:
+            cached = None
+        if cached is None:
+            pt = page_table.repeat_interleave(K, dim=0)
+            offs = torch.arange(1 - K, 1, device=cache_seqlens.device, dtype=torch.int32)
+            cs = (cache_seqlens.to(torch.int32).view(bs, 1) + offs).clamp_(min=1).view(-1)
+            query_offsets = torch.arange(bs * K + 1, device=cs.device, dtype=torch.int32)
+            if shared is not None:
+                shared[metadata_key] = (pt, cs, query_offsets)
+        else:
+            pt, cs, query_offsets = cached
+            if not getattr(self, '_welm_verify_reuse_logged', False) and torch.cuda.is_current_stream_capturing():
+                self._welm_verify_reuse_logged = True
+                print('WeLM Verify metadata reused during capture', flush=True)
         dedup = _welm_dedup_decode_state(
             forward_batch, q_dec, key_cache, pt, cs, layer, window_size, False, verify=True,
         )
@@ -1640,7 +1683,8 @@ class FlashAttentionBackend(AttentionBackend):
                 v_cache=value_cache,
                 page_table=pt,
                 cache_seqlens=cs,
-                cu_seqlens_q=torch.arange(bs * K + 1, device=cs.device, dtype=torch.int32),
+                cu_seqlens_q=query_offsets,
+                welm_verify_pair=K == 2,
                 max_seqlen_q=1,
                 softmax_scale=layer.scaling,
                 causal=True,

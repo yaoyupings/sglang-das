@@ -934,6 +934,9 @@ class LogitsProcessor(nn.Module):
                     )
 
                     if skinny_gemm_supported(hs, lm_head.weight):
+                        head = getattr(lm_head.weight, '_welm_head', None)
+                        if head is not None and 0 < hs.shape[0] <= 64 and embedding_bias is None:
+                            return head(hs)
                         return skinny_gemm(hs, lm_head.weight)
                 logits = torch.matmul(hs, lm_head.weight.T)
         else:

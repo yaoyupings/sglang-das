@@ -686,7 +686,28 @@ __global__ __launch_bounds__(256) void welm_dec_fp8co_partial(
     }
     const uint16_t* e = reinterpret_cast<const uint16_t*>(raw);
     float amax = 0.f;
+#ifdef WELM_PACKED_QUERY_MAX
+    uint32_t pairs[8];
+#pragma unroll
+    for (int index = 0; index < 8; ++index)
+      pairs[index] = reinterpret_cast<const uint32_t*>(raw)[index] & 0x7fff7fffu;
+#pragma unroll
+    for (int stride = 4; stride > 0; stride >>= 1) {
+#pragma unroll
+      for (int index = 0; index < stride; ++index)
+        asm("v_pk_max_u16 %0, %1, %2" : "=v"(pairs[index]) : "v"(pairs[index]), "v"(pairs[index + stride]));
+    }
+    const unsigned magnitude = max(pairs[0] >> 16, pairs[0] & 0xffffu);
+    amax = bf16_to_f(magnitude);
+#pragma unroll
+    for (int index = 0; index < 16; ++index) qf[index] = bf16_to_f(e[index]);
+    if (magnitude > 0x7f80u) {
+      amax = 0.f;
+      for (int index = 0; index < 16; ++index) amax = fmaxf(amax, fabsf(qf[index]));
+    }
+#else
     for (int t = 0; t < 16; t++) { qf[t] = bf16_to_f(e[t]); amax = fmaxf(amax, fabsf(qf[t])); }
+#endif
     amax = fmaxf(amax, shfl_xor(amax, 16));
     amax = fmaxf(amax, shfl_xor(amax, 32));
 #ifdef WELM_LANE_SUM

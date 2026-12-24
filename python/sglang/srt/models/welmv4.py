@@ -419,6 +419,15 @@ _welm_aligned_cache = {}
 _welm_aligned_verified = set()
 _WELM_QKVO_DECODE = get_bool_env_var('WELM_QKVO_DECODE', 'false')
 _welm_offline_reported = set()
+_WELM_SKINNY_MIRROR = os.environ.get('WELM_SKINNY_MIRROR') == '1'
+_WELM_PACKED_MIRROR = bool(os.environ.get('WELM_SKINNY_FP8_LIB')) and _WELM_SKINNY_MIRROR
+_WELM_MIRROR_MIN_ROWS = 4 if _WELM_PACKED_MIRROR else 8
+_WELM_ARN_INPUT_FP8 = os.environ.get('WELM_ARN_INPUT_FP8', '')
+_WELM_ARN_MOE_FP8 = os.environ.get('WELM_ARN_MOE_FP8') == '1' and os.environ.get('WELM_MOE_TILES') == '1'
+if _WELM_ARN_MOE_FP8:
+    from welm_moe_tiles import decode_activation
+_welm_arn_quant_checked = set()
+_welm_skinny_checked = set()
 
 
 def _welm_load_qkvo(attention, tensors):
@@ -560,6 +569,48 @@ class _WelmDenseFp8Method:
 def _welm_linear(x: Optional[torch.Tensor], w: torch.Tensor, prequant=None) -> torch.Tensor:
     from sglang.srt.layers.welmv4_fast_op import skinny_gemm, skinny_gemm_supported
 
+    if (_WELM_SKINNY_MIRROR and x is not None and w.shape == (4108, 2048)
+            and x.ndim == 2 and _WELM_MIRROR_MIN_ROWS <= x.shape[0] <= 48 and x.dtype == w.dtype == torch.bfloat16):
+        from lightop.quant.fp8 import per_token_quant_fp8
+        from welm_decode_project import project
+
+        packed = getattr(w, '_offline_fp8', None)
+        if packed is None:
+            packed = getattr(w, '_skinny_fp8', None)
+        if packed is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError('Missing FP8 mirror warmup')
+            factors = (w.float().abs().amax(1, keepdim=True) / 448.).clamp(min=1e-8)
+            packed = ((w.float() / factors).to(torch.float8_e4m3fn).contiguous(), factors)
+            w._skinny_fp8 = packed
+        inputs, scales = prequant if prequant is not None else per_token_quant_fp8(x.contiguous(), dtype=torch.float8_e4m3fn)
+        output = torch.empty((x.shape[0], 4108), device=x.device, dtype=x.dtype)
+        if _WELM_PACKED_MIRROR and x.shape[0] <= 12:
+            from welm_decode_project import pack_weight, skinny
+
+            if not hasattr(w, '_mirror_layout'):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError('Missing packed mirror warmup')
+                w._mirror_layout = pack_weight(packed[0])
+            skinny(inputs, w._mirror_layout, scales, packed[1], output, (1, 8))
+            if torch.cuda.is_current_stream_capturing() and 'packed' not in _welm_skinny_checked:
+                _welm_skinny_checked.add('packed')
+                print('WeLM packed mirror captured', x.shape[0], flush=True)
+        else:
+            project(inputs, packed[0], scales, packed[1], output, (16, 16, 256, 1))
+        if x.shape[0] not in _welm_skinny_checked and not torch.cuda.is_current_stream_capturing():
+            reference = _welm_fp8_linear(x, w, (inputs, scales))
+            error = (output.float() - reference.float()).norm() / reference.float().norm().clamp(min=1e-6)
+            if not error.item() < .001:
+                raise RuntimeError(f'Mirror GEMM error: {error.item()}')
+            _welm_skinny_checked.add(x.shape[0])
+            print('WeLM skinny mirror verified', x.shape[0], flush=True)
+        return output
+    if (_WELM_ARN_INPUT_FP8 == 'select' and prequant is not None and x is not None
+            and x.shape[0] <= 64 and w.shape[0] in (3084, 3596)):
+        if not hasattr(w, '_offline_fp8') and (w.data_ptr(), tuple(w.shape)) not in _welm_fp8_wcache:
+            raise RuntimeError('Unprepared decode projection during capture')
+        return _welm_fp8_linear(x, w, prequant)
     if x is None or _welm_dense_fp8_ok(x, w):
         assert x is not None or (prequant is not None and w.dtype == torch.bfloat16)
         if prequant is not None:
@@ -716,6 +767,13 @@ def _welm_mirror_ids_for_imitated(attn, imitated_layer_idx: int) -> List[int]:
 
 
 _WELM_ARN_VERIFY = get_bool_env_var("WELM_ARN_VERIFY", "false")
+_WELM_VERIFY_QUANT = _WELM_ARN_VERIFY and os.environ.get('WELM_VERIFY_QUANT') == '1'
+_WELM_VERIFY_METADATA = os.environ.get('WELM_VERIFY_METADATA') == '1'
+_WELM_DSPARK_BF16_CAPTURE = os.environ.get('WELM_DSPARK_BF16_CAPTURE') == '1'
+
+
+def _welm_quant_mode_ok(mode):
+    return mode.is_decode() or (_WELM_VERIFY_QUANT and mode.is_target_verify())
 
 
 def _welm_arn_mode_ok(mode):
@@ -1521,7 +1579,17 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         ):
             welm_ar_pool.arm(self._arn_off)
         peer_state = None
-        if _WELM_AITER_NORM and self.aiter_ar_pool and prequant is not None:
+        if (_WELM_ARN_MOE_FP8 and self.aiter_ar_pool and prequant is not None
+                and torch.cuda.is_current_stream_capturing() and _welm_quant_mode_ok(forward_batch.forward_mode)):
+            state = dict(source=hidden_states, packed=prequant, used=False)
+            token = decode_activation.set(state)
+            try:
+                experts_output = self.experts(hidden_states, topk_output, **moe_kwargs)
+            finally:
+                decode_activation.reset(token)
+            if not state['used']:
+                raise RuntimeError('AITER did not consume the fused decode activation')
+        elif _WELM_AITER_NORM and self.aiter_ar_pool and prequant is not None:
             if (_WELM_PEER_SUM and self.tp_size == 2 and not use_reduce_scatter and not self.use_a2a
                     and self.fuse_shared_expert and shared_output is None and not moe_kwargs
                     and not return_components and not dump_this_layer and 4096 <= num_tokens <= 32768
@@ -2161,7 +2229,7 @@ class Qwen2MoeAttention(nn.Module):
                 if self.need_clear_kv_cache:
                     kv_mirror_states.clear()
                 if use_qkvg:
-                    q, gate = _welm_linear(hidden_states, self.qkvg_weight).split(
+                    q, gate = _welm_linear(hidden_states, self.qkvg_weight, input_prequant).split(
                         [self.q_size, self.num_heads], dim=-1
                     )
                 else:
@@ -2776,9 +2844,23 @@ class Qwen2MoeDecoderLayer(nn.Module):
             if residual_after_layernorm:
                 residual = hidden_states.to(torch.float32)
         elif _arn_in:
+            if (_WELM_ARN_INPUT_FP8 and _WELM_SKINNY_MIRROR and self.attn_tp_size == 2
+                    and not dump_this_layer and _welm_quant_mode_ok(forward_batch.forward_mode)
+                    and hidden_states.shape[1] == 2048 and self.self_attn.qkvg_weight is not None):
+                merged = self.self_attn.qkvgm_weight
+                width = (merged if merged is not None else self.self_attn.qkvg_weight).shape[0]
+                rows = hidden_states.shape[0]
+                if ((width == 4108 and _WELM_MIRROR_MIN_ROWS <= rows <= 48)
+                        or (_WELM_ARN_INPUT_FP8 == 'select' and ((width == 3084 and 16 < rows <= 32)
+                            or (width == 3596 and (8 <= rows <= 16 or 32 <= rows <= 64))))):
+                    input_prequant = (torch.empty_like(hidden_states, dtype=torch.float8_e4m3fn),
+                                      torch.empty((rows, 1), device=hidden_states.device, dtype=torch.float32))
             hidden_states, _, residual = welm_arn.ar_input_norm(
-                hidden_states, residual, self.input_layernorm.weight, self.input_layernorm.eps
+                hidden_states, residual, self.input_layernorm.weight, self.input_layernorm.eps, input_prequant
             )
+            if input_prequant is not None and width not in _welm_arn_quant_checked:
+                _welm_arn_quant_checked.add(width)
+                print('WeLM ARN input FP8 captured', width, flush=True)
         elif (_WELM_INPUT_QUANT and residual_after_layernorm and not dump_this_layer
               and forward_batch.forward_mode.is_extend() and self.self_attn.qkvg_weight is not None
               and self.self_attn.kv_mirror_layer_idx not in self.kv_mirror_layers
@@ -3022,10 +3104,14 @@ class Qwen2MoeDecoderLayer(nn.Module):
                 elif hidden_states.shape[0] != indices.numel():
                     raise RuntimeError('Inconsistent mirror projection row count')
                 residual = residual[indices]
+            decode_quant = (_WELM_ARN_MOE_FP8 and _arn_att and not dump_this_layer
+                            and getattr(self.mlp, 'aiter_ar_pool', False) and _welm_quant_mode_ok(forward_batch.forward_mode)
+                            and 0 < original_rows <= 128 and hidden_states.shape[1] == 2048
+                            and torch.cuda.is_current_stream_capturing())
             if (
                 _WELM_NORM_QUANT
                 and self.is_layer_sparse
-                and (aiter_quant or getattr(self.mlp, "accepts_prequant", False))
+                and (decode_quant or aiter_quant or getattr(self.mlp, "accepts_prequant", False))
                 and not is_dp_attention_enabled()
                 and hidden_states.shape[0] > 0
             ):
@@ -3443,6 +3529,18 @@ class Qwen2MoeModel(nn.Module):
                 forward_batch.custom_last_index = _welm_last_index(forward_batch)
 
         aux_hidden_states = []
+        draft_features = None
+        if (_WELM_DSPARK_BF16_CAPTURE and getattr(self, 'welm_capture_prenorm', False)
+                and forward_batch.forward_mode.is_extend_without_speculative() and self.scale_seq_times == 0
+                and len(self.layers_to_capture) == 5 and hidden_states.shape[0] >= 1024
+                and not torch.cuda.is_current_stream_capturing()):
+            draft_features = hidden_states.new_empty((hidden_states.shape[0], 6, hidden_states.shape[1]),
+                                                    dtype=torch.bfloat16)
+            if not getattr(self, '_draft_features_logged', False):
+                self._draft_features_logged = True
+                logger.info('WeLM dspark BF16 prefill capture active')
+        if _WELM_VERIFY_METADATA and forward_batch.forward_mode.is_target_verify():
+            forward_batch.welm_verify_metadata = {}
         # TBO's operation plan only carries hidden/residual.  Mirror state is
         # a mutable per-forward control object, so use the ordinary loop when
         # this model has KV-mirror pairs.
@@ -3461,11 +3559,15 @@ class Qwen2MoeModel(nn.Module):
         else:
             for i in range(self.start_layer, self.end_layer):
                 if i in self.layers_to_capture:
-                    aux_hidden_states.append(
-                        hidden_states + residual
-                        if residual is not None
-                        else hidden_states
-                    )
+                    if draft_features is None:
+                        aux_hidden_states.append(hidden_states + residual if residual is not None else hidden_states)
+                    else:
+                        feature = draft_features[:, len(aux_hidden_states)]
+                        if residual is None:
+                            feature.copy_(hidden_states)
+                        else:
+                            torch.add(hidden_states, residual, out=feature)
+                        aux_hidden_states.append(feature)
                 with get_global_expert_distribution_recorder().with_current_layer(i):
                     layer = self.layers[i]
                     if _WELM_PEER_INPUT:
@@ -3556,6 +3658,19 @@ class Qwen2MoeModel(nn.Module):
                             eps=self.norm.eps,
                         )
 
+        if draft_features is not None:
+            if len(aux_hidden_states) != 5:
+                raise RuntimeError('Incomplete dSpark feature capture')
+            anchor = draft_features[:, 5]
+            if pre_norm_hidden_states is not None and pre_norm_hidden_states.shape == anchor.shape:
+                anchor.copy_(pre_norm_hidden_states)
+            else:
+                anchor.zero_()
+                indices = forward_batch.custom_last_index
+                if (pre_norm_hidden_states is not None and indices is not None
+                        and indices.shape[0] == pre_norm_hidden_states.shape[0]):
+                    anchor[indices] = pre_norm_hidden_states.to(anchor.dtype)
+            return hidden_states, draft_features.flatten(1)
         if getattr(self, "welm_capture_prenorm", False) and len(aux_hidden_states) > 0:
             # WeLM dspark: 6th feature = pre-final-norm hidden (h_anchor).  A
             # KV-mirror prefill has already cut rows to one per request; put
@@ -4050,6 +4165,22 @@ class WeLMV4MoeForCausalLM(nn.Module):
             if pending_qkvo:
                 raise ValueError(list(pending_qkvo))
         self.post_init_after_load_weights(is_nextn=is_nextn)
+        if not is_nextn and os.environ.get('WELM_FP8_HEAD') == '1':
+            from welm_decode_project import prepare_head
+            self.lm_head.weight._welm_head = prepare_head(self.lm_head.weight)
+        if _WELM_ARN_INPUT_FP8 == 'select' and not offline:
+            count = 0
+            for decoder in LayerManager.decoder_layer.values():
+                attention = decoder.self_attn
+                weight = attention.qkvg_weight
+                if (weight is None or attention.qkvgm_weight is not None
+                        or weight.shape not in ((3084, 2048), (3596, 2048))):
+                    continue
+                factors = (weight.float().abs().amax(1, keepdim=True) / 448.).clamp(min=1e-8)
+                packed = (weight.float() / factors).to(torch.float8_e4m3fn).contiguous()
+                _welm_fp8_wcache[(weight.data_ptr(), tuple(weight.shape))] = (packed, factors)
+                count += 1
+            print('WeLM decode projection weights prepared', count, flush=True)
         if offline:
             bound = 0
             for decoder in LayerManager.decoder_layer.values():

@@ -330,6 +330,7 @@ def vllm_flash_attn_with_kvcache(
     sinks=None,
     ver=3,
     layout=None,
+    welm_verify_pair=False,
 ):
     if WELM_Q_PRESCALED and softmax_scale is not None:
         softmax_scale = q.shape[-1] ** -0.5
@@ -390,6 +391,8 @@ def vllm_flash_attn_with_kvcache(
                 ):
                     _dec_kw = {"gate": _g}
                     WELM_OUT_GATE_DONE = True
+                if welm_verify_pair:
+                    _dec_kw['verify_pair'] = True
         out = _dec_fn(
             q.view(B, H, D),
             k_cache,

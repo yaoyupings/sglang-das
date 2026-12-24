@@ -227,10 +227,18 @@ def ar_norm_after_attn(x, residual, onorm_w, rnorm_w, eps, quant_out=None, out=N
     return out, res_out, f32
 
 
-def ar_input_norm(x, residual, w, eps):
+def ar_input_norm(x, residual, w, eps, quant_out=None):
     """Fused AR + ppln input_layernorm(clone_fp32_out). Returns (out, out, fp32_out)."""
     out = torch.empty_like(x)
     f32 = torch.empty_like(x, dtype=torch.float32)
     _once("fused AR+input norm in use")
-    _launch(1, x, w, None, residual, out, None, f32, None, None, eps)
+    packed, scales = quant_out if quant_out is not None else (None, None)
+    if quant_out is not None:
+        if (_ST.get('nr', 2) != 2 or not hasattr(_LIB, 'welm_arn_input_fp8')
+                or packed.shape != x.shape or packed.dtype != torch.float8_e4m3fn
+                or scales.shape != (x.shape[0], 1) or scales.dtype != torch.float32
+                or not all(buffer.device == x.device and buffer.is_contiguous() for buffer in quant_out)):
+            raise RuntimeError('Unsupported FP8 ARN input configuration')
+        _once('fused AR+input norm+FP8 in use')
+    _launch(1, x, w, None, residual, out, None, f32, packed, scales, eps)
     return out, out, f32

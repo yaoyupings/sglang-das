@@ -95,6 +95,65 @@ def _dump(kind: str, **tensors) -> None:
 # Number of `hidden_size`-wide features the target hands over per token.
 WELM_DSPARK_NUM_CTX_FEATURES = 5  # e, out9, out17, out25, out32  -> fc
 WELM_DSPARK_NUM_TARGET_FEATURES = 6  # ... + pre-final-norm hidden  -> h_anchor
+_DSPARK_ROPE_TABLE = os.environ.get('WELM_DSPARK_ROPE_TABLE') == '1'
+_DSPARK_ANCHOR = os.environ.get('WELM_DSPARK_SPARSE_ANCHOR') == '1'
+
+
+@triton.jit
+def _draft_anchor_kernel(hidden, positions, ends, slots, anchors, hidden_stride: tl.constexpr,
+                         width: tl.constexpr):
+    row = tl.program_id(0)
+    if tl.load(positions + row) == tl.load(ends + row):
+        destination = tl.load(slots + row).to(tl.int64)
+        columns = tl.arange(0, width)
+        state = tl.load(hidden + row * hidden_stride + columns)
+        tl.store(anchors + destination * width + columns, state.to(tl.bfloat16))
+
+
+def _draft_anchor_write(hidden, positions, ends, slots, anchors):
+    _draft_anchor_kernel[(hidden.shape[0],)](hidden, positions, ends, slots, anchors,
+                                            hidden.stride(0), hidden.shape[1], num_warps=2)
+
+
+def _draft_rope_table(frequencies, capacity):
+    positions = torch.arange(capacity, device=frequencies.device, dtype=torch.float64)
+    angles = positions[:, None] * frequencies.double()
+    return torch.cat((angles.cos(), angles.sin()), dim=1).float()
+
+
+@triton.jit
+def _draft_tail_kernel(states, positions, table, count, capacity, row_stride: tl.constexpr,
+                       head_stride: tl.constexpr, pos_stride: tl.constexpr, heads: tl.constexpr,
+                       block: tl.constexpr):
+    parts = tl.program_id(0) * block + tl.arange(0, block)
+    rows = parts // heads
+    features = tl.arange(0, 32)
+    valid = rows < count
+    position = tl.load(positions + rows * pos_stride, mask=valid, other=0).to(tl.int64)
+    valid = valid & (position >= 0) & (position < capacity)
+    trig = table + position[:, None] * 64 + features[None, :]
+    cosine = tl.load(trig, mask=valid[:, None], other=1.0)
+    sine = tl.load(trig + 32, mask=valid[:, None], other=0.0)
+    base = rows * row_stride + (parts % heads) * head_stride + 192
+    tail = states + base[:, None] + features[None, :]
+    first = tl.load(tail, mask=valid[:, None], other=0.0).to(tl.float32)
+    second = tl.load(tail + 32, mask=valid[:, None], other=0.0).to(tl.float32)
+    tl.store(tail, first * cosine - second * sine, mask=valid[:, None])
+    tl.store(tail + 32, first * sine + second * cosine, mask=valid[:, None])
+
+
+def _draft_rotate(states, positions, frequencies, table):
+    if table is None or states.shape[-1] != 256 or states.stride(-1) != 1 or positions.ndim != 1:
+        return welm_dspark_apply_tail_rope(states, positions, frequencies)
+    count, heads, width = states.shape
+    if count != positions.numel():
+        raise ValueError('Unexpected draft RoPE row count')
+    if count:
+        block = 8
+        _draft_tail_kernel[(triton.cdiv(count * heads, block),)](
+            states, positions, table, count, table.shape[0], states.stride(0), states.stride(1),
+            positions.stride(0), heads, block, num_warps=1, enable_fp_fusion=False)
+    return states
 
 
 # --------------------------------------------------------------------------- #
@@ -147,6 +206,9 @@ def welm_dspark_apply_tail_rope(
 # thing in one launch per layer, flash-style over the context window.
 # --------------------------------------------------------------------------- #
 _DSPARK_FUSED_ATTN = os.environ.get("WELM_DSPARK_FUSED_ATTN", "1") != "0"
+_DSPARK_PRUNE_LAST = os.environ.get("WELM_DSPARK_PRUNE_LAST") == "1"
+_DSPARK_PAGED = _DSPARK_FUSED_ATTN and os.environ.get("WELM_DSPARK_PAGED") == "1"
+_DSPARK_SINGLE_SLOT = os.environ.get("WELM_DSPARK_SINGLE_SLOT") == "1"
 _LOG2E = 1.4426950408889634
 
 
@@ -164,6 +226,7 @@ def _welm_dspark_block_attn_fused(
     W: tl.constexpr, K: tl.constexpr, D: tl.constexpr,
     NH: tl.constexpr, NKV: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_S: tl.constexpr, BLOCK_K: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
 ):
     """out[b, k, kvh*REP + r, :] = softmax([ctx ; block] + sink) @ [v_ctx ; v_blk].
 
@@ -196,21 +259,31 @@ def _welm_dspark_block_attn_fused(
     for s0 in range(0, W, BLOCK_S):
         keys = s0 + tl.arange(0, BLOCK_S)
         kmask = keys < W
-        ok = tl.load(VALID + b * svb + keys, mask=kmask, other=0)
-        kt = tl.load(
-            KC + b * skcb + keys[:, None] * skcs + kvh * skch + d[None, :],
-            mask=kmask[:, None], other=0.0,
-        )
+        if PAGE_SIZE:
+            locations = tl.load(VALID + b * svb + keys, mask=kmask, other=-1)
+            ok = locations >= 0
+            locations = tl.maximum(locations, 0)
+            pages = (locations // PAGE_SIZE).to(tl.int64)
+            offsets = locations % PAGE_SIZE
+            key_base = pages * skcb + kvh * skcs + offsets * skch
+            value_base = pages * svcb + kvh * svcs + offsets
+            key_ptr = KC + key_base[:, None] + d[None, :]
+            value_ptr = VC + value_base[:, None] + d[None, :] * svch
+        else:
+            ok = tl.load(VALID + b * svb + keys, mask=kmask, other=0)
+            key_ptr = KC + b * skcb + keys[:, None] * skcs + kvh * skch + d[None, :]
+            value_ptr = VC + b * svcb + keys[:, None] * svcs + kvh * svch + d[None, :]
+        kt = tl.load(key_ptr, mask=kmask[:, None], other=0.0)
         s = tl.dot(q, tl.trans(kt)) * s2
         s = tl.where((ok != 0)[None, :] & kmask[None, :], s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
         alpha = tl.exp2(m_i - m_new)
         p = tl.exp2(s - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, 1)
-        vv = tl.load(
-            VC + b * svcb + keys[:, None] * svcs + kvh * svch + d[None, :],
-            mask=kmask[:, None], other=0.0,
-        )
+        if PAGE_SIZE:
+            vv = tl.load(value_ptr, mask=ok[:, None], other=0.0)
+        else:
+            vv = tl.load(value_ptr, mask=kmask[:, None], other=0.0)
         # p in bf16 would cost ~0.2% of the output; a hi/lo pair keeps the PV
         # product at fp32 accuracy for the price of one more tiny mmac.
         p_hi = p.to(tl.bfloat16)
@@ -248,16 +321,17 @@ def _welm_dspark_block_attn_fused(
 def _welm_dspark_block_attention_fused(q, k_blk, v_blk, k_ctx, v_ctx, ctx_valid, sink, scale):
     bs, K, nh, d = q.shape
     nkv = k_blk.shape[2]
-    W = k_ctx.shape[1]
+    paged = ctx_valid.dtype != torch.bool
+    W = ctx_valid.shape[1]
     rows = (nh // nkv) * K
-    block_m = 32 if rows <= 32 else 16
+    block_m = 16 if _DSPARK_SINGLE_SLOT and K == 1 else (32 if rows <= 32 else 16)
     wk = max(16, triton.next_power_of_2(K))
     block_s = int(os.environ.get("WELM_DSPARK_ATTN_BLOCK_S", "32"))
     stages = int(os.environ.get("WELM_DSPARK_ATTN_STAGES", "1"))
     out = torch.empty((bs, K, nh, d), dtype=q.dtype, device=q.device)
     grid = (bs * nkv, triton.cdiv(rows, block_m))
     _welm_dspark_block_attn_fused[grid](
-        q, k_ctx, v_ctx, k_blk, v_blk, ctx_valid.view(torch.uint8), sink, out,
+        q, k_ctx, v_ctx, k_blk, v_blk, ctx_valid if paged else ctx_valid.view(torch.uint8), sink, out,
         q.stride(0), q.stride(1), q.stride(2),
         k_ctx.stride(0), k_ctx.stride(1), k_ctx.stride(2),
         v_ctx.stride(0), v_ctx.stride(1), v_ctx.stride(2),
@@ -268,6 +342,7 @@ def _welm_dspark_block_attention_fused(q, k_blk, v_blk, k_ctx, v_ctx, ctx_valid,
         scale,
         W=W, K=K, D=d, NH=nh, NKV=nkv,
         BLOCK_M=block_m, BLOCK_S=block_s, BLOCK_K=wk,
+        PAGE_SIZE=k_ctx.shape[2] if paged else 0,
         num_warps=4, num_stages=stages,
     )
     return out.view(bs, K, nh * d)
@@ -375,6 +450,7 @@ class WelmDSparkAttention(nn.Module):
             persistent=False,
         )
         self.scale = self.head_dim ** -0.5 * (0.1 * math.log(float(rs["factor"])) + 1.0) ** 2
+        self.rope_table = None
 
         # Only used as the layer handle for pool.set_kv_buffer(); never called.
         self.attn = RadixAttention(
@@ -396,7 +472,7 @@ class WelmDSparkAttention(nn.Module):
         kv = F.linear(h, w)
         k, v = kv.split([self.kv_size, self.kv_size], -1)
         k = self.k_norm(k.reshape(-1, self.head_dim)).view(-1, self.num_kv_heads, self.head_dim)
-        k = welm_dspark_apply_tail_rope(k, positions, self.inv_freq)
+        k = _draft_rotate(k, positions, self.inv_freq, self.rope_table)
         return k, v.reshape(-1, self.num_kv_heads, self.head_dim)
 
     def forward(
@@ -408,14 +484,15 @@ class WelmDSparkAttention(nn.Module):
         ctx_valid: torch.Tensor,
         bs: int,
         K: int,
+        keep_slots: Optional[int] = None,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(h)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], -1)
-        q = welm_dspark_apply_tail_rope(
-            q.reshape(-1, self.num_heads, self.head_dim), positions, self.inv_freq
+        q = _draft_rotate(
+            q.reshape(-1, self.num_heads, self.head_dim), positions, self.inv_freq, self.rope_table
         )
         k = self.k_norm(k.reshape(-1, self.head_dim)).view(-1, self.num_kv_heads, self.head_dim)
-        k = welm_dspark_apply_tail_rope(k, positions, self.inv_freq)
+        k = _draft_rotate(k, positions, self.inv_freq, self.rope_table)
         v = v.reshape(-1, self.num_kv_heads, self.head_dim)
         out = welm_dspark_block_attention(
             q.view(bs, K, self.num_heads, self.head_dim),
@@ -427,7 +504,9 @@ class WelmDSparkAttention(nn.Module):
             self.local_sink(),
             self.scale,
         )
-        out, _ = self.o_proj(out.view(bs * K, -1))
+        if keep_slots is not None:
+            out = out[:, :keep_slots].contiguous()
+        out, _ = self.o_proj(out.view(-1, self.q_size))
         return self.o_norm(out)
 
 
@@ -519,6 +598,16 @@ class WelmDSparkBackbone(DFlashDraftModel):
         self._draft_pool_resolver = draft_pool if callable(draft_pool) else (lambda: draft_pool)
         self._req_to_token = req_to_token
         dev = self.fc.weight.device
+        if _DSPARK_ROPE_TABLE:
+            frequencies = self.layers[0].self_attn.inv_freq.to(dev)
+            if frequencies.numel() != 32:
+                raise ValueError('Draft RoPE cache requires 64 rotary dimensions')
+            table = _draft_rope_table(frequencies, req_to_token.shape[1] + self.block_size + 64)
+            for layer in self.layers:
+                if not torch.equal(frequencies, layer.self_attn.inv_freq.to(dev)):
+                    raise ValueError('Inconsistent draft rotary frequencies')
+                layer.self_attn.rope_table = table
+            logger.info('WeLM dspark cached tail RoPE: %d positions', table.shape[0])
         rows = int(req_to_token.shape[0])
         self._anchor_dummy_row = rows
         self.anchor_buf = torch.zeros(
@@ -625,6 +714,15 @@ class WelmDSparkBackbone(DFlashDraftModel):
                 "noslot", "WeLM dspark: injection without state_slot; h_anchor not updated"
             )
             return
+        if (_DSPARK_ANCHOR and cache_loc_2d is None and commit_lens is None and final_pos is not None
+                and hpre.ndim == 2 and hpre.shape[0] >= 512 and hpre.shape[1] == 2048
+                and hpre.stride(1) == 1 and self.anchor_buf.dtype == torch.bfloat16
+                and self.anchor_buf.is_contiguous() and not torch.cuda.is_current_stream_capturing()
+                and all(item.numel() == hpre.shape[0] and item.is_contiguous()
+                        for item in (positions, final_pos, state_slot))):
+            _draft_anchor_write(hpre, positions, final_pos, state_slot, self.anchor_buf)
+            self._warn_once('anchor_write', 'WeLM dspark sparse prefill anchor active')
+            return
         hpre = hpre.to(self.anchor_buf.dtype)
         slot = state_slot.to(torch.int64)
         if cache_loc_2d is not None and commit_lens is not None:
@@ -659,13 +757,18 @@ class WelmDSparkBackbone(DFlashDraftModel):
         fb = SimpleNamespace(n_gram_input_ids=NGramInputIds(input_ids_grams=grams))
         return tm._compute_oe_embedding(bonus_ids, fb, base)
 
-    def _gather_ctx(self, layer_id, rows, anchor):
-        pool = self._pool()
+    def _context_locations(self, rows, anchor):
         W = self.swa
         cp = anchor.unsqueeze(1) - (W - 1) + torch.arange(W, device=anchor.device)
         valid = cp >= 0
         cp = cp.clamp(0, self._req_to_token.shape[1] - 1)
-        locs = self._req_to_token[rows.to(torch.int64).unsqueeze(1), cp].to(torch.int64)
+        locs = self._req_to_token[rows.to(torch.int64).unsqueeze(1), cp]
+        return locs, valid
+
+    def _gather_ctx(self, layer_id, rows, anchor):
+        pool = self._pool()
+        locs, valid = self._context_locations(rows, anchor)
+        locs = locs.to(torch.int64)
         ps = int(pool.page_size)
         pg, off = locs // ps, locs % ps
         kb = pool.k_buffer[layer_id - pool.start_layer]  # [pages, H, ps, D]
@@ -692,6 +795,11 @@ class WelmDSparkBackbone(DFlashDraftModel):
         Kr = T // bs
         if Kr > K:
             raise RuntimeError(f"WeLM dspark: runtime block {Kr} > trained {K}")
+        if _DSPARK_SINGLE_SLOT:
+            if Kr != 1:
+                raise RuntimeError('Single-slot draft requires gamma=1')
+            K = Kr
+            self._warn_once('single_slot', 'WeLM dspark single-slot proposal')
         if input_embeds is None:
             input_embeds = self.forward_embed(input_ids)
         H = input_embeds.shape[-1]
@@ -712,16 +820,34 @@ class WelmDSparkBackbone(DFlashDraftModel):
         e_bonus = self._bonus_input(bonus, rows, pos0, emb[:, 0]).to(self.fc.weight.dtype)
         h_anchor = self.anchor_buf[rows.to(torch.int64)]
         z = self.eh_proj(torch.cat((self.e_norm(e_bonus.contiguous()), self.h_norm(h_anchor)), -1))
-        u = torch.cat((z.unsqueeze(1).to(emb.dtype), emb[:, 1:]), 1).reshape(bs * K, H)
+        if K == 1:
+            u = z.to(emb.dtype)
+        else:
+            u = torch.cat((z.unsqueeze(1).to(emb.dtype), emb[:, 1:]), 1).reshape(bs * K, H)
 
         anchor = pos0.to(torch.int64) - 1
+        if _DSPARK_PAGED:
+            pool = self._pool()
+            locations, active = self._context_locations(rows, anchor)
+            valid = locations.masked_fill(~active, -1).contiguous()
+            self._warn_once('paged', 'WeLM dspark direct paged SWA')
+        prune_last = _DSPARK_PRUNE_LAST and Kr < K and len(self.layers) > 0
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
-            k_ctx, v_ctx, valid = self._gather_ctx(attn.attn.layer_id, rows, anchor)
-            u = u + attn(layer.input_layernorm(u), positions_full, k_ctx, v_ctx, valid, bs, K)
+            if _DSPARK_PAGED:
+                index = attn.attn.layer_id - pool.start_layer
+                k_ctx, v_ctx = pool.k_buffer[index], pool.v_buffer[index]
+            else:
+                k_ctx, v_ctx, valid = self._gather_ctx(attn.attn.layer_id, rows, anchor)
+            keep_slots = Kr if prune_last and i == len(self.layers) - 1 else None
+            update = attn(layer.input_layernorm(u), positions_full, k_ctx, v_ctx, valid, bs, K, keep_slots)
+            if keep_slots is not None:
+                u = u.view(bs, K, H)[:, :Kr].reshape(bs * Kr, H)
+                self._warn_once('prune_last', f'WeLM dspark last projection slots: {Kr}/{K}')
+            u = u + update
             u = u + layer.mlp(layer.post_attention_layernorm(u))
         out = self.norm(u)
-        if Kr < K:
+        if Kr < K and not prune_last:
             out = out.view(bs, K, H)[:, :Kr].reshape(bs * Kr, H)
         _dump(
             "block", input_ids=input_ids, positions=positions, rows=rows,
@@ -781,6 +907,8 @@ class WelmDSparkDraftModel(DSparkDraftMixin, WelmDSparkBackbone):
             attn = self.layers[0].self_attn
             nh, nkv, d = attn.num_heads, attn.num_kv_heads, attn.head_dim
             K, W = int(self.block_size), int(self.swa)
+            if _DSPARK_SINGLE_SLOT:
+                K = 1
             dev = self.fc.weight.device
             q = torch.zeros(1, K, nh, d, dtype=torch.bfloat16, device=dev)
             kb = torch.zeros(1, K, nkv, d, dtype=torch.bfloat16, device=dev)
@@ -788,7 +916,18 @@ class WelmDSparkDraftModel(DSparkDraftMixin, WelmDSparkBackbone):
             valid = torch.ones(1, W, dtype=torch.bool, device=dev)
             sink = torch.zeros(nh, dtype=torch.bfloat16, device=dev)
             _welm_dspark_block_attention_fused(q, kb, kb, kc, kc, valid, sink, 0.05)
+            if _DSPARK_PAGED:
+                pool = self._pool()
+                keys, values = pool.k_buffer[0], pool.v_buffer[0]
+                if (keys.stride(-1) != 1 or values.stride(-1) != 1 or
+                        keys.shape != (keys.shape[0], nkv, pool.page_size, d) or
+                        values.shape != (keys.shape[0], nkv, d, pool.page_size)):
+                    raise ValueError('Unsupported WeLM draft KV layout')
+                locations = torch.full((1, W), -1, dtype=self._req_to_token.dtype, device=dev)
+                _welm_dspark_block_attention_fused(q, kb, kb, keys, values, locations, sink, 0.05)
         except Exception as exc:  # never block startup on a warmup
+            if _DSPARK_PAGED:
+                raise
             logger.warning("WeLM dspark: fused block-attn warmup failed: %s", exc)
 
     def warmup_dspark_projections(self) -> None:

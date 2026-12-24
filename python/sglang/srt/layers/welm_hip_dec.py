@@ -16,6 +16,7 @@ _SWA_LIB = None
 _SWA_PATH = os.environ.get('WELM_DEC_SWA_LIB')
 _FULL_LIB = None
 _FULL_PATH = os.environ.get('WELM_DEC_FULL_LIB')
+_PAIR_PATH = os.environ.get('WELM_VERIFY_PAIR_LIB')
 _LOG2E = 1.4426950408889634
 _P, _I, _L = ctypes.c_void_p, ctypes.c_int, ctypes.c_long
 
@@ -43,8 +44,16 @@ def supported(q, k_cache, v_cache):
             and k_cache.dtype in (torch.bfloat16, torch.float8_e4m3fn, torch.uint8))
 
 
+@lru_cache(maxsize=1)
+def _pair_library():
+    library = ctypes.CDLL(_PAIR_PATH)
+    print('WeLM paired verify full attention', _PAIR_PATH, flush=True)
+    return library
+
+
 def hip_decode(q, k_cache, v_cache, block_table, seq_lens, softmax_scale, max_context_len,
-               sinks=None, out=None, window_left=-1, kv_scales=None, cp=None, block_s=32, gate=None):
+               sinks=None, out=None, window_left=-1, kv_scales=None, cp=None, block_s=32, gate=None,
+               verify_pair=False):
     """gate (B, H), stride(1) == 1: also apply out *= sigmoid(gate) (sigmoid_mul_strided_)."""
     from sglang.srt.layers.welmv4_fast_op import _welm_dec_attn_reduce_kernel
     B, H, D = q.shape
@@ -77,8 +86,24 @@ def hip_decode(q, k_cache, v_cache, block_table, seq_lens, softmax_scale, max_co
         library = _FULL_LIB
     else:
         library = _lib()
-    r = library.welm_dec_partial_launch(
-        _I(3 if kv8 else 0), _I(cp), _I(B * KVH), _I(gs), _P(q.data_ptr()), _P(k_cache.data_ptr()), _P(v_cache.data_ptr()),
+    partial = library.welm_dec_partial_launch
+    query_ptr = q.data_ptr()
+    if (verify_pair and _PAIR_PATH and kv8 and window_left == -1 and cp == 8 and B >= 32 and B % 2 == 0
+            and (KVH, H, D, PAGE) == (1, 12, 256, 64) and q.dtype == torch.bfloat16
+            and k_cache.is_contiguous() and v_cache.is_contiguous() and q.stride(-1) == 1
+            and block_table.dtype == seq_lens.dtype == torch.int32 and seq_lens.is_contiguous()
+            and block_table.stride(-1) == 1):
+        pair = _pair_library()
+        packed = torch.empty((B, 516, 4), dtype=torch.int32, device=q.device)
+        query_ptr = packed.data_ptr()
+        status = pair.welm_pack_query(_P(q.data_ptr()), _P(query_ptr), _I(B), _L(q.stride(0)), _L(q.stride(1)),
+                                      _I(KVH), _I(G), ctypes.c_float(softmax_scale * ks * f8 * _LOG2E),
+                                      _P(torch.cuda.current_stream().cuda_stream))
+        if status:
+            raise RuntimeError(f'Paired verify query packing failed: {status}')
+        partial = pair.welm_dec_packed_partial_launch
+    r = partial(
+        _I(3 if kv8 else 0), _I(cp), _I(B * KVH), _I(gs), _P(query_ptr), _P(k_cache.data_ptr()), _P(v_cache.data_ptr()),
         _P(block_table.data_ptr()), _P(seq_lens.data_ptr()), _P(mid_o.data_ptr()), _P(mid_lse.data_ptr()),
         ctypes.c_float(softmax_scale * ks * f8 * _LOG2E),
         _L(q.stride(0)), _L(q.stride(1)), _L(k_cache.stride(0)), _L(k_cache.stride(1)), _L(k_cache.stride(2)),

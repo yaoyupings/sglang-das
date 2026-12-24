@@ -226,13 +226,13 @@ __global__ void __launch_bounds__(NT, 1) arn_kernel(
         for (int j = 0; j < VPT; j++) { h[j] = bf(h[j]); ss2 += h[j] * h[j]; }
 #ifndef NOFUSEMAX
         float hwm = 0.f;
-        if (QUANT) {
+        if (QUANT && MODE == 0) {
 #pragma unroll
             for (int j = 0; j < VPT; j++) hwm = fmaxf(hwm, fabsf(h[j] * wr[j]));
         }
         float inv2;
         float sxf = 0.f;
-        if (QUANT) {
+        if (QUANT && MODE == 0) {
             float2 sm = block_sum_max(ss2, hwm, sh2);
             inv2 = rsqrtf(sm.x * inv_cols + eps);
             sxf = fmaxf(bf(sm.y * inv2), 1e-10f) / 448.f;
@@ -261,9 +261,15 @@ __global__ void __launch_bounds__(NT, 1) arn_kernel(
         }
         if (QUANT) {
 #ifndef NOFUSEMAX
-            float sx = sxf;
+            float sx = MODE == 0 ? sxf : fmaxf(block_max(amax, sh), 1e-10f) / 448.f;
+#else
+#ifdef WELM_ARN_AITER
+            float peak = block_max(amax, sh);
+            float sx = MODE == 0 ? peak * (1.f / 448.f) : fmaxf(peak, 1e-10f) / 448.f;
+            if (sx == 0.f) sx = 1.f;
 #else
             float sx = fmaxf(block_max(amax, sh), 1e-10f) / 448.f;
+#endif
 #endif
             if (act) {
 #if defined(SWCVT) || (defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx938__))
@@ -278,7 +284,11 @@ __global__ void __launch_bounds__(NT, 1) arn_kernel(
 #else
                 float v[VPT];
 #pragma unroll
+#ifdef WELM_ARN_AITER
+                for (int j = 0; j < VPT; j++) v[j] = fminf(fmaxf(MODE == 0 ? ob[j] * (1.f / sx) : ob[j] / sx, -448.f), 448.f);
+#else
                 for (int j = 0; j < VPT; j++) v[j] = fminf(fmaxf(ob[j] / sx, -448.f), 448.f);
+#endif
                 int q[2];
                 q[0] = __builtin_hcu_cvt_pk_fp8_f32(v[0], v[1], 0, false);
                 q[0] = __builtin_hcu_cvt_pk_fp8_f32(v[2], v[3], q[0], true);
@@ -311,11 +321,15 @@ extern "C" int welm_arn_launch_n(int nr, int mode, int quant, int grid, void* co
                                    (float*)res_out, (float*)f32_out, (uint8_t*)xq, (float*)xs, eps)
 #define LN(N) if (end) { if (mode == 0 && quant) L(0, true, true, N); else if (mode == 0) L(0, false, true, N); else L(1, false, true, N); } \
               else { if (mode == 0 && quant) L(0, true, false, N); else if (mode == 0) L(0, false, false, N); else L(1, false, false, N); }
-    if (nr == 2) { LN(2) } else { LN(4) }
+    if (nr == 2 && mode == 1 && quant) {
+        if (end) L(1, true, true, 2); else L(1, true, false, 2);
+    } else if (nr == 2) { LN(2) } else { LN(4) }
 #undef LN
 #undef L
     return (int)hipGetLastError();
 }
+
+extern "C" int welm_arn_input_fp8() { return 1; }
 
 extern "C" int welm_arn_launch(int mode, int quant, int grid, const void* in0, const void* in1, void* s0, void* s1,
                                void* self, int rank, int rows, int cols, const void* g0, const void* g1,
