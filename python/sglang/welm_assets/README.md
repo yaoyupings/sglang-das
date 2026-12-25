@@ -1,45 +1,7 @@
-# WeLM release assets
+# WeLM 部署配置
 
-Runtime assets the WeLM-v4.5-80B-A3B fp8 8-card deployment needs besides the
-model and (optionally) the tuned rocBLAS library. The launcher script is kept
-outside the sglang package (deployment tooling, not part of the inference
-framework).
+- `gemm/tuned_r.csv` 和 `tuned_r0.csv` 至 `tuned_r7.csv` 是 TunableOp 配置。
+- `kvfp8/welm_kv_fp8_scales.json` 是模型 KV Cache 的逐层量化尺度。
+- `vendor_fa/flash_attn/` 只保留部署版 Python 接口。FA 开发源码及 CUTLASS 依赖由算子团队独立维护，构建说明见 `csrc/welm/README.md`。
 
-| Path | What | Used by |
-|---|---|---|
-| `vendor_fa/` | WeLM-patched vendor flash_attn (dim-256 prefill, partial paged attention) | launcher must put it first on `PYTHONPATH` |
-| `fa8/flash_attn_hg_cuda.so` | fp8 prefix-prefill FA kernel (P-shift build) | `flashattention_backend.py` (default for `WELM_FA8_MODDIR`) |
-| `kvfp8/welm_kv_fp8_scales.json` | static per-layer K/V scales for the fp8_e4m3 KV cache | `WELM_KV_FP8_SCALES` |
-| `gemm/tuned_r<N>.csv` | offline TunableOp GEMM picks, one per device ordinal | `PYTORCH_TUNABLEOP_FILENAME` |
-
-GPU architectures (2026-11-10):
-- `vendor_fa/flash_attn_2_cuda*.so` is a gfx938 + gfx936 build of flash-attention-cutlass
-  branch `welm-938d256` @ 45ce210 (welm + the d256 contiguous-varlen pipeline path enabled on
-  gfx938, from upstream 6d4dcba). Built with `FLASH_GFX_ARCHS=gfx938,gfx936 FLASH_BUILD_HG=0`;
-  on a local disk this takes about 6 minutes, on NFS it is IO-bound and takes hours. Older builds
-  are kept next to it: `*.so.bak_938only_20261108` and `*.so.bak_3arch_20261021`.
-- `libwelm_arn.so` and `libwelm_hip_dec.so` are gfx938 + gfx936. gfx936 (BW1000) has no fp8
-  instructions and is bf16-only: there ARN quantizes with the software e4m3 path, and the fp8
-  decode / prefix kernels are traps that the launchers refuse (return -2).
-- `fa8/` and `kvfp8/` are fp8-only (gfx938).
-
-The custom HIP kernels live next to their Python wrappers:
-`srt/layers/libwelm_hip_dec.so`, `srt/layers/libwelm_arn.so`,
-`srt/layers/oe_host_gather.so`, `srt/layers/attention/welm_pa_part.so`,
-`srt/layers/attention/welm_fa256.so`.
-
-Binaries (`*.so`) and `vendor_fa/` are not tracked in git: deploy by copying
-the whole `sglang` package directory, not by cloning the repository.
-
-## Deploy
-
-1. Copy the `sglang` package directory into the target's
-   `python3.10/dist-packages/`.
-2. (Optional) copy the tuned rocBLAS library and set `ROCBLAS_TENSILE_LIBPATH`.
-3. Copy the launcher `start_welm_8card.sh` (kept outside the package) to the
-   target and run `bash start_welm_8card.sh [PORT] [LOG]`. It locates this
-   directory through `import sglang`.
-
-The launcher checks that every asset and the model exist and exits with an
-error if anything is missing. It also fails if the log does not show the page
-router as active. Keep `LOG` on a local disk.
+线上启动配置仍从 `WELM_ASSETS_DIR`（默认 `/opt/welm`）加载。部署时将 `gemm/` 和 `kvfp8/` 按同名目录复制到资源根目录。保留匹配的 `vendor_fa/` 动态库、`lib/gfx938/`、rocBLAS 调优库、启动脚本和配置，不要用源码目录做带删除的整目录同步。仓库不含这些二进制依赖。

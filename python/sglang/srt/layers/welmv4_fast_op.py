@@ -560,7 +560,7 @@ _WELM_STORE_KV_TILED_MIN_T = int(os.environ.get("WELM_STORE_KV_TILED_MIN_T", "25
 _WELM_PAGE_STORE = os.environ.get('WELM_PAGE_STORE') == '1'
 _page_store_logged = False
 if _WELM_PAGE_STORE:
-    from welm_page_store import page_store
+    from sglang.srt.welm.welm_page_store import page_store
 
 
 def welm_hcu_store_kv(cache_k, cache_v, k_buffer, v_buffer, loc, kv_scales=None):

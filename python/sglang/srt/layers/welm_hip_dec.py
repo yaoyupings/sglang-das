@@ -24,7 +24,8 @@ _P, _I, _L = ctypes.c_void_p, ctypes.c_int, ctypes.c_long
 def _lib():
     global _LIB
     if _LIB is None:
-        so = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libwelm_hip_dec.so")
+        from sglang.srt.welm.assets import library_path
+        so = library_path('libwelm_hip_dec.so', __file__)
         if not os.path.exists(so):
             raise RuntimeError(f"{so} not found: WELM_HIP_DEC is set, run `bash welm_hip_dec_build.sh` in {os.path.dirname(so)}")
         _LIB = ctypes.CDLL(so)

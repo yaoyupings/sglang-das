@@ -23,7 +23,8 @@ _hip = None
 def _ext():
     global _mod
     if _mod is None:
-        so = os.path.join(os.path.dirname(__file__), "oe_host_gather.so")
+        from sglang.srt.welm.assets import library_path
+        so = library_path('oe_host_gather.so', __file__)
         spec = importlib.util.spec_from_file_location("oe_host_gather", so)
         _mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(_mod)

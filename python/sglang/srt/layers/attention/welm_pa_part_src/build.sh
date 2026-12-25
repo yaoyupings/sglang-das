@@ -1,3 +1,4 @@
-#!/bin/bash
-cd /root/welm_opt/pa_part
-eval /opt/dtk/bin/aicc -x hip -c welm_pa_part.cpp -o welm_pa_part.o -I. $(cat flags.txt) -DTORCH_EXTENSION_NAME=welm_pa_part -fvisibility=hidden && eval /opt/dtk/bin/aicc -shared -o welm_pa_part.so welm_pa_part.o $(cat lflags.txt)
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+exec python3 "$here/../../../../csrc/welm/build_extension.py" "$here/welm_pa_part.cpp" welm_pa_part "${1:-$here/..}"

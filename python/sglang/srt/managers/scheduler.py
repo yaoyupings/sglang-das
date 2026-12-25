@@ -1174,6 +1174,11 @@ class Scheduler(
             _,
             _,
         ) = self.tp_worker.get_worker_info()
+        if os.environ.get('WELM_SCHEDULER_PREFILL_LIMIT'):
+            limit = int(os.environ['WELM_SCHEDULER_PREFILL_LIMIT'])
+            if not 0 < limit <= self.max_prefill_tokens:
+                raise ValueError('WeLM scheduler prefill limit exceeds worker budget')
+            self.max_prefill_tokens = limit
         # DFlash auto-enables the legacy formula; other workloads opt in via
         # --min-free-slots-delay. Built independently of the prefill delayer.
         self.min_free_slots_delayer: Optional[MinFreeSlotsDelayer] = None
@@ -6680,3 +6685,9 @@ def run_scheduler_process(
             # and the synchronize() in destroy() could itself hang.
             if scheduler.gracefully_exit:
                 scheduler.release_host_resources()
+
+
+if os.environ.get('WELM_ADAPTIVE_PDI') == '1':
+    from sglang.srt.welm.welm_adaptive_pdi import patch_scheduler
+
+    patch_scheduler(sys.modules[__name__])

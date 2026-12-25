@@ -392,6 +392,10 @@ def welm_embed_with_oe(
 # floor there). Weights are quantized lazily from the bf16 copy. 0 = off.
 _WELM_DENSE_FP8_MIN_M = int(os.environ.get("WELM_DENSE_FP8_MIN_M", "0"))
 _WELM_GATE_QUANT = os.environ.get("WELM_GATE_QUANT") == "1"
+if os.environ.get('WELM_MOE_TILES') == '1':
+    from sglang.srt.welm.aiter_runtime import configure_aiter
+
+    configure_aiter()
 _WELM_INPUT_QUANT = os.environ.get('WELM_INPUT_QUANT') == '1'
 _WELM_LEAN_NORM = os.environ.get('WELM_LEAN_NORM') == '1'
 _WELM_AITER_NORM = os.environ.get('WELM_AITER_NORM') == '1'
@@ -399,15 +403,15 @@ _WELM_PEER_SUM = bool(os.environ.get('WELM_PEER_SUM_LIB'))
 _WELM_PEER_NORM = _WELM_PEER_SUM and os.environ.get('WELM_PEER_NORM') == '1'
 _WELM_PEER_INPUT = _WELM_PEER_SUM and _WELM_INPUT_QUANT and os.environ.get('WELM_PEER_INPUT') == '1'
 if _WELM_PEER_INPUT:
-    from welm_input_quant import peer_input_quant
+    from sglang.srt.welm.welm_input_quant import peer_input_quant
 if _WELM_PEER_NORM:
-    from welm_peer_norm import pending as peer_norm_scope, apply_norm as peer_norm_apply
+    from sglang.srt.welm.welm_peer_norm import pending as peer_norm_scope, apply_norm as peer_norm_apply
     from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
 _WELM_DIRECT_PROJECT = _WELM_PEER_NORM and bool(os.environ.get('WELM_PROJECTION_LIB'))
 if _WELM_DIRECT_PROJECT:
-    from welm_peer_norm import direct_project
+    from sglang.srt.welm.welm_peer_norm import direct_project
 if _WELM_PEER_SUM:
-    from welm_peer_sum import pending as peer_sum_scope
+    from sglang.srt.welm.welm_peer_sum import pending as peer_sum_scope
 if _WELM_AITER_NORM:
     from sglang.srt.layers.moe.moe_runner.aiter import welm_prequant
 _WELM_LEAN_INPUT = os.environ.get('WELM_LEAN_INPUT') == '1'
@@ -425,14 +429,14 @@ _WELM_MIRROR_ROPE = os.environ.get('WELM_MIRROR_ROPE') == '1'
 _WELM_DIRECT_MIRROR = _WELM_MIRROR_ROPE and os.environ.get('WELM_DIRECT_MIRROR') == '1'
 _WELM_PACK_MIRROR = _WELM_DIRECT_MIRROR and os.environ.get('WELM_PACK_MIRROR') == '1'
 if _WELM_MIRROR_ROPE:
-    from welm_mirror_rope import mirror_rope
+    from sglang.srt.welm.welm_mirror_rope import mirror_rope
 if _WELM_MIRROR_TAIL:
-    from welm_moe_tiles import mirror_prefill_rows
+    from sglang.srt.welm.welm_moe_tiles import mirror_prefill_rows
 _welm_input_reported = False
 if _WELM_INPUT_QUANT:
-    from welm_input_quant import input_quant
+    from sglang.srt.welm.welm_input_quant import input_quant
 if _WELM_GATE_QUANT:
-    from welm_gate_quant import gate_quant
+    from sglang.srt.welm.welm_gate_quant import gate_quant
 _WELM_DENSE_AR_POOL = get_bool_env_var("WELM_DENSE_AR_POOL", "false")
 _welm_fp8_wcache: Dict[Tuple[int, Tuple[int, ...]], Tuple[torch.Tensor, torch.Tensor]] = {}
 _WELM_QKVG_ALIGN = os.environ.get('WELM_QKVG_ALIGN') == '64'
@@ -446,7 +450,7 @@ _WELM_MIRROR_MIN_ROWS = 4 if _WELM_PACKED_MIRROR else 8
 _WELM_ARN_INPUT_FP8 = os.environ.get('WELM_ARN_INPUT_FP8', '')
 _WELM_ARN_MOE_FP8 = os.environ.get('WELM_ARN_MOE_FP8') == '1' and os.environ.get('WELM_MOE_TILES') == '1'
 if _WELM_ARN_MOE_FP8:
-    from welm_moe_tiles import decode_activation
+    from sglang.srt.welm.welm_moe_tiles import decode_activation
 _welm_arn_quant_checked = set()
 _welm_skinny_checked = set()
 
@@ -593,7 +597,7 @@ def _welm_linear(x: Optional[torch.Tensor], w: torch.Tensor, prequant=None) -> t
     if (_WELM_SKINNY_MIRROR and x is not None and w.shape == (4108, 2048)
             and x.ndim == 2 and _WELM_MIRROR_MIN_ROWS <= x.shape[0] <= 48 and x.dtype == w.dtype == torch.bfloat16):
         from lightop.quant.fp8 import per_token_quant_fp8
-        from welm_decode_project import project
+        from sglang.srt.welm.welm_decode_project import project
 
         packed = getattr(w, '_offline_fp8', None)
         if packed is None:
@@ -607,7 +611,7 @@ def _welm_linear(x: Optional[torch.Tensor], w: torch.Tensor, prequant=None) -> t
         inputs, scales = prequant if prequant is not None else per_token_quant_fp8(x.contiguous(), dtype=torch.float8_e4m3fn)
         output = torch.empty((x.shape[0], 4108), device=x.device, dtype=x.dtype)
         if _WELM_PACKED_MIRROR and x.shape[0] <= 12:
-            from welm_decode_project import pack_weight, skinny
+            from sglang.srt.welm.welm_decode_project import pack_weight, skinny
 
             if not hasattr(w, '_mirror_layout'):
                 if torch.cuda.is_current_stream_capturing():
@@ -1123,7 +1127,7 @@ class LayerManager:
             normalized = mirror_rope(key[:0], key, target.k_norm.weight, positions, cache,
                                      positions[:0], target.k_norm.eps)[1]
         if _WELM_PACK_MIRROR:
-            from welm_mirror_rope import mirror_store
+            from sglang.srt.welm.welm_mirror_rope import mirror_store
             mirror_store(key, value, target.k_norm.weight, positions, cache, target.k_norm.eps,
                          buffers, slots)
         else:
@@ -4260,7 +4264,7 @@ class WeLMV4MoeForCausalLM(nn.Module):
                 raise ValueError(list(pending_qkvo))
         self.post_init_after_load_weights(is_nextn=is_nextn)
         if not is_nextn and os.environ.get('WELM_FP8_HEAD') == '1':
-            from welm_decode_project import prepare_head
+            from sglang.srt.welm.welm_decode_project import prepare_head
             self.lm_head.weight._welm_head = prepare_head(self.lm_head.weight)
         if _WELM_ARN_INPUT_FP8 == 'select' and not offline:
             count = 0

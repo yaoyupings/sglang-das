@@ -365,9 +365,8 @@ def _welm_fp8_prefill_ok(q, key_cache, window_size, total_k):
 def _welm_hg():
     if not _welm_hg_mod:
         import os, sys
-        # fp8 prefix-prefill FA kernel module (P-shift build), shipped in sglang/welm_assets/fa8
-        default = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "welm_assets", "fa8")
-        sys.path.insert(0, os.environ.get("WELM_FA8_MODDIR") or os.path.normpath(default))
+        from sglang.srt.welm.assets import library_dir
+        sys.path.insert(0, os.environ.get("WELM_FA8_MODDIR") or str(library_dir()))
         import flash_attn_hg_cuda
         _welm_hg_mod.append(flash_attn_hg_cuda)
     return _welm_hg_mod[0]
@@ -1757,7 +1756,7 @@ class FlashAttentionBackend(AttentionBackend):
                         and max_seqlen_q > 128 and sum(host[0]) == t_pre and max(host[0]) <= max_seqlen_q
                         and getattr(_welm_hg(), 'welm_tile_schedule', False)):
                     global _welm_tile_logged
-                    from welm_tiles import tile_order
+                    from sglang.srt.welm.welm_tiles import tile_order
                     cached = getattr(forward_batch, 'welm_prefill_tiles', None)
                     if cached is None or cached[0] != host:
                         cached = (host, tile_order(*host, q.device, _WELM_TILE_MODE))
@@ -1768,7 +1767,7 @@ class FlashAttentionBackend(AttentionBackend):
                             and destination.dtype == torch.bfloat16
                             and getattr(forward_batch, 'welm_gate_descale', None) is not None):
                         global _welm_last_block_logged
-                        from welm_tiles import last_blocks
+                        from sglang.srt.welm.welm_tiles import last_blocks
                         tiles = last_blocks(host[0], q.device)
                         destination.zero_()
                         if not _welm_last_block_logged:
@@ -1779,7 +1778,7 @@ class FlashAttentionBackend(AttentionBackend):
                             and 640 <= n_pre * ((prefill_max + 63) // 64)
                             and page_table.shape[1] * 64 >= prefill_max):
                         global _welm_swa_logged
-                        from welm_tiles import visible_kv_pages
+                        from sglang.srt.welm.welm_tiles import visible_kv_pages
                         page_cache = getattr(forward_batch, 'welm_swa_pages', None)
                         if page_cache is None or page_cache[:2] != (host, window_size[0]):
                             visible = visible_kv_pages(*host, window_size[0], q.device)

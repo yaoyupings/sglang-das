@@ -92,8 +92,8 @@ class _VendorPA:
 
 def _bundled():
     """The partial kernel built from welm_pa_part_src next to this module."""
-    so = (os.environ.get("WELM_PA_PART_SO")
-          or os.path.join(os.path.dirname(__file__), "welm_pa_part.so"))
+    from sglang.srt.welm.assets import library_path
+    so = os.environ.get('WELM_PA_PART_SO') or library_path('welm_pa_part.so', __file__)
     spec = importlib.util.spec_from_file_location("welm_pa_part", so)
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)

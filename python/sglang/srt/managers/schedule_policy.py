@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 """Request scheduler policy"""
 
 import os
+import sys
 import time
 import random
 from collections import Counter, defaultdict
@@ -1539,3 +1540,9 @@ class PrefillAdder:
         self.running_batch.filter_batch(keep_indices=keep_indices)
         self.preempt_list.extend(preemptible_reqs)
         return True
+
+
+if os.environ.get('WELM_SHORTEST_EXTEND') in ('1', 'aged_lpm'):
+    from sglang.srt.welm.welm_shortest_extend import patch_policy
+
+    patch_policy(sys.modules[__name__])

@@ -16,7 +16,9 @@
 import faulthandler
 import logging
 import multiprocessing as mp
+import os
 import signal
+import sys
 import threading
 import time
 from enum import Enum, auto
@@ -990,3 +992,9 @@ def run_data_parallel_controller_process(
         traceback = get_exception_traceback()
         logger.error(f"DataParallelController hit an exception: {traceback}")
         parent_process.send_signal(signal.SIGQUIT)
+
+
+if os.environ.get('WELM_DP_PAGE_ROUTE') == '1':
+    from sglang.srt.welm.welm_page_route import patch_controller
+
+    patch_controller(sys.modules[__name__])

@@ -36,7 +36,8 @@ class _Handle(ctypes.Structure):
 def _lib():
     global _LIB, _HIP
     if _LIB is None:
-        so = os.environ.get("WELM_ARN_SO") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "libwelm_arn.so")
+        from sglang.srt.welm.assets import library_path
+        so = os.environ.get('WELM_ARN_SO') or library_path('libwelm_arn.so', __file__)
         _LIB = ctypes.CDLL(so)
         _LIB.welm_arn_launch.restype = ctypes.c_int
         _LIB.welm_arn_launch.argtypes = [_I, _I, _I, _P, _P, _P, _P, _P, _I, _I, _I, _P, _P, _P, _P, _P, _P, _P, _P,

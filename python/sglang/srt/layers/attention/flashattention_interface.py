@@ -803,9 +803,14 @@ def _welm_fa256():
             return _welm_fa256_mod
         if _WELM_FA256_CFG in (1, 4, 20):
             try:
-                from sglang.srt.layers.attention import welm_fa256
+                import importlib.util
+                from sglang.srt.welm.assets import library_path
 
-                _welm_fa256_mod = welm_fa256
+                path = library_path('welm_fa256.so', __file__)
+                spec = importlib.util.spec_from_file_location('welm_fa256', path)
+                extension = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(extension)
+                _welm_fa256_mod = extension
             except ImportError as e:
                 logger.warning(f"welm_fa256 unavailable, using vendor kernel: {e}")
     return _welm_fa256_mod or None

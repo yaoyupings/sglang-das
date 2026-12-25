@@ -48,7 +48,8 @@ def _pa():
         except Exception:
             pass
     if _mod is None:
-        so = os.path.join(os.path.dirname(__file__), "welm_pa_part.so")
+        from sglang.srt.welm.assets import library_path
+        so = library_path('welm_pa_part.so', __file__)
         spec = importlib.util.spec_from_file_location("welm_pa_part", so)
         _mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(_mod)
