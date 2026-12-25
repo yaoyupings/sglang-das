@@ -280,6 +280,8 @@ def _welm_start_dump_pass() -> None:
 
 
 _WELM_FUSED_EMBED_AR = get_bool_env_var("WELM_FUSED_EMBED_AR", "true")
+_WELM_OE_LOOKUP = os.environ.get('WELM_OE_LOOKUP') == '1'
+_oe_checked = set()
 
 
 def _welm_trace_target_logits(forward_batch, input_ids, positions, logits_output):
@@ -357,11 +359,28 @@ def welm_embed_with_oe(
     Every vocab-parallel lookup is non-zero on exactly one rank, so summing the
     concatenated local shards is bit-identical to reducing each separately.
     """
-    hashed = _oe_hashed_ids(input_ids, n_gram_input_ids, vocab_size, oe_grams, oe_vocab_sizes)
-    parts = [m._embed_local_shard(h) for m, h in zip(oe_embed, hashed)]
-    parts.append(embed_tokens._embed_local_shard(input_ids))
-    buf = tensor_model_parallel_all_reduce(torch.cat(parts, dim=-1))
-    oe_dim = sum(p.shape[-1] for p in parts[:-1])
+    packed = None
+    oe_dim = 2048
+    if (_WELM_OE_LOOKUP and tuple(oe_grams) == (2, 2, 3, 3) and len(oe_embed) == 4
+            and len(oe_vocab_sizes) == 4 and vocab_size == 155648 and input_ids.numel() > 0):
+        from sglang.srt.layers.welm_oe_lookup import lookup_2233
+        packed = lookup_2233((*oe_embed, embed_tokens), input_ids, n_gram_input_ids,
+                             oe_vocab_sizes, vocab_size)
+    bucket = 'large' if input_ids.numel() >= 4096 else 'small'
+    if packed is None or (bucket not in _oe_checked and not torch.cuda.is_current_stream_capturing()):
+        hashed = _oe_hashed_ids(input_ids, n_gram_input_ids, vocab_size, oe_grams, oe_vocab_sizes)
+        parts = [m._embed_local_shard(h) for m, h in zip(oe_embed, hashed)]
+        parts.append(embed_tokens._embed_local_shard(input_ids))
+        reference = torch.cat(parts, dim=-1)
+        if packed is not None:
+            if not torch.equal(packed.view(torch.uint8), reference.view(torch.uint8)):
+                raise RuntimeError('WeLM fused OE mismatch')
+            _oe_checked.add(bucket)
+            print('WeLM OE lookup verified', bucket, flush=True)
+        else:
+            packed = reference
+            oe_dim = sum(part.shape[-1] for part in parts[:-1])
+    buf = tensor_model_parallel_all_reduce(packed)
     oe, base = buf.split([oe_dim, buf.shape[-1] - oe_dim], dim=-1)
     emb_new, _ = oe_up_proj(oe)
     return (base + emb_new) / 2.0
@@ -403,6 +422,8 @@ _welm_rope_verified = set()
 _WELM_ROPE_TWO_WARPS = os.environ.get('WELM_ROPE_TWO_WARPS') == '1'
 _WELM_DECODE_ROPE = os.environ.get('WELM_DECODE_ROPE') == '1'
 _WELM_MIRROR_ROPE = os.environ.get('WELM_MIRROR_ROPE') == '1'
+_WELM_DIRECT_MIRROR = _WELM_MIRROR_ROPE and os.environ.get('WELM_DIRECT_MIRROR') == '1'
+_WELM_PACK_MIRROR = _WELM_DIRECT_MIRROR and os.environ.get('WELM_PACK_MIRROR') == '1'
 if _WELM_MIRROR_ROPE:
     from welm_mirror_rope import mirror_rope
 if _WELM_MIRROR_TAIL:
@@ -1063,6 +1084,60 @@ class LayerManager:
     @staticmethod
     def set_decoder_layer(layer_idx, decoder_layer):
         LayerManager.decoder_layer[layer_idx] = decoder_layer
+
+    @staticmethod
+    def store_mirror(layer_id, key, value, positions, batch):
+        if not (4096 <= key.shape[0] <= 32768 and batch.enable_kv_mirror
+                and batch.forward_mode.is_extend_without_speculative()
+                and get_global_server_args().speculative_algorithm is None
+                and get_pp_group().world_size == 1 and not _welm_dump_enabled()
+                and not _WELM_QKV_CAP and not torch.cuda.is_current_stream_capturing()
+                and layer_id in LayerManager.decoder_layer and key.is_cuda
+                and key.dtype == value.dtype == torch.bfloat16 and key.shape[1] == 256
+                and key.stride() in ((4108, 1), (4160, 1)) and value.stride() == key.stride()
+                and positions.numel() == key.shape[0] and positions.is_contiguous()):
+            return False
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+        from sglang.srt.layers.welmv4_fast_op import welm_hcu_store_kv
+
+        backend = get_attn_backend()
+        target = LayerManager.decoder_layer[layer_id].self_attn
+        slots = batch.out_cache_loc
+        if not (getattr(backend, '_use_hcu_legacy_layout', False)
+                and not backend.fa_skip_kv_cache and not backend.use_sliding_window_kv_pool
+                and getattr(backend, 'attn_cp_size', 1) == 1 and target.attn.layer_id == layer_id
+                and not target.is_nextn and target.q_norm is None and target.k_norm is not None
+                and target.k_norm.weight.numel() == 256 and target.k_norm.weight.is_contiguous()
+                and target.head_dim == 256 and target.qk_rope_head_dim == 64 and target.q_size == 3072
+                and target.qkvg_weight is not None and slots is not None and slots.ndim == 1
+                and slots.numel() == key.shape[0] and slots.is_contiguous()):
+            return False
+        buffers = _welm_fused_kv_store_buffers(batch, layer_id, key.dtype)
+        cache = target.rotary_emb.cos_sin_cache
+        if not (buffers and len(buffers) == 3 and buffers[0].shape[1:] == (1, 64, 256)
+                and buffers[1].shape[1:] == (1, 256, 64) and cache.shape[-1] == 64
+                and cache.is_contiguous() and cache.dtype in (torch.bfloat16, torch.float32)):
+            return False
+        verify = not getattr(target, '_direct_verified', False)
+        if verify or not _WELM_PACK_MIRROR:
+            normalized = mirror_rope(key[:0], key, target.k_norm.weight, positions, cache,
+                                     positions[:0], target.k_norm.eps)[1]
+        if _WELM_PACK_MIRROR:
+            from welm_mirror_rope import mirror_store
+            mirror_store(key, value, target.k_norm.weight, positions, cache, target.k_norm.eps,
+                         buffers, slots)
+        else:
+            welm_hcu_store_kv(normalized, value, buffers[0], buffers[1], slots, buffers[2])
+        if verify:
+            actual_key = buffers[0].view(torch.uint8).view(-1, 256)[slots.long()]
+            actual_value = buffers[1].view(torch.uint8)[slots.long() // 64, 0, :, slots.long() % 64]
+            for actual, original, scale in zip((actual_key, actual_value), (normalized, value), buffers[2]):
+                expected = (original.float() * (1.0 / scale)).clamp(-448, 448).to(torch.float8_e4m3fn)
+                if not torch.equal(actual, expected.view(torch.uint8)):
+                    raise RuntimeError(f'WeLM mirror cache mismatch at layer {layer_id}')
+            target._direct_verified = True
+            print('WeLM direct mirror verified', layer_id, 'packed', _WELM_PACK_MIRROR, flush=True)
+        return True
 
     @staticmethod
     def post_init(kv_mirror_layers, kv_mirror_imitated_layers, is_nextn=False):
@@ -2161,6 +2236,7 @@ class Qwen2MoeAttention(nn.Module):
         dump_this_layer = _welm_should_dump_layer(self.layer_idx)
         dump_prefix = f"model.layers.{self.layer_idx}.self_attn"
         use_qkvg = self.qkvg_weight is not None and not dump_this_layer
+        direct_mirror = False
         gate = None
         if kv_mirror_states is None:
             kv_mirror_states = _get_welm_kv_mirror_states(forward_batch)
@@ -2183,6 +2259,10 @@ class Qwen2MoeAttention(nn.Module):
                         mirror_qkv[..., off : off + kv_width],
                         mirror_qkv[..., off + kv_width : off + 2 * kv_width],
                     )
+                    if _WELM_DIRECT_MIRROR and LayerManager.store_mirror(
+                        mirror_layer_id, *kv_mirror_states[mirror_layer_id], positions, forward_batch
+                    ):
+                        kv_mirror_states[mirror_layer_id] = (None, None)
                 q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             else:
                 if use_qkvg:
@@ -2226,6 +2306,7 @@ class Qwen2MoeAttention(nn.Module):
                         f"{self.kv_mirror_imitated_layers[self.kv_mirror_layers.index(self.kv_mirror_layer_idx)]})"
                     )
                 k, v = kv_activation
+                direct_mirror = k is None and v is None and _WELM_DIRECT_MIRROR
                 if self.need_clear_kv_cache:
                     kv_mirror_states.clear()
                 if use_qkvg:
@@ -2255,10 +2336,11 @@ class Qwen2MoeAttention(nn.Module):
             _welm_dump_tensor(f"{dump_prefix}.v", v)
 
         q_shape = q.shape
-        k_shape = k.shape
+        k_shape = None if direct_mirror else k.shape
         mode = forward_batch.forward_mode
         use_fast_qk = (
             _WELM_FAST_QK
+            and not direct_mirror
             and not dump_this_layer
             and self.q_norm is None
             and self.head_dim > self.qk_rope_head_dim > 0
@@ -2277,7 +2359,19 @@ class Qwen2MoeAttention(nn.Module):
         q_prescaled = False
         attn_kwargs_save = True
         query_quant = None
-        if use_fast_qk:
+        if direct_mirror:
+            indices = forward_batch.custom_last_index
+            if (indices is None or indices.numel() != q.shape[0] or not indices.is_contiguous()
+                    or q.shape[1] != 3072 or q.stride(1) != 1 or q.dtype != torch.bfloat16):
+                raise RuntimeError('Unexpected direct mirror Q layout')
+            if q.shape[0]:
+                mirror_rope(q, q[:0, :256], self.k_norm.weight, positions,
+                            self.rotary_emb.cos_sin_cache, indices, self.k_norm.eps)
+            attn_kwargs_save = False
+            if not getattr(Qwen2MoeAttention, '_mirror_rope_logged', False):
+                Qwen2MoeAttention._mirror_rope_logged = True
+                print('WeLM mirror rope active (direct)', flush=True)
+        elif use_fast_qk:
             # The HCU paged-attention path used for decode / target verify
             # rescales q by softmax_scale / default_scale; fold that into the
             # rope kernel (same bf16 rounding) and tell the wrapper.

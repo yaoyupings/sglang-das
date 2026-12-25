@@ -15,6 +15,8 @@ import triton.language as tl
 # persistent-matmul router is faster.
 WELM_FAST_ROUTER_MAX_M = int(os.environ.get("WELM_FAST_ROUTER_MAX_M", str(1 << 30)))
 _WELM_ROUTER_MAX32 = os.environ.get('WELM_ROUTER_MAX32') == '1'
+_ROUTER_TILE = os.environ.get('WELM_ROUTER_TILE', '')
+_ROUTER_REPORTED = False
 
 
 # ---------------------------------------------------------------------------
@@ -146,6 +148,7 @@ def welm_fast_router_topk(
     shared_expert_id: int = -1,
     ids_dtype: torch.dtype = torch.int64,
     prefill_order: bool = False,
+    router_tile: str = _ROUTER_TILE,
 ):
     """sigmoid(x @ W^T) -> biased top-k. Returns (topk_weights, topk_ids, scores).
 
@@ -168,6 +171,17 @@ def welm_fast_router_topk(
     else:
         # bit-identical to the 64x128 tile (same K order), ~30% faster
         BLOCK_M, BLOCK_N, BLOCK_K, split_k, nw = 128, 128, 64, 1, 4
+    top_warps = 1
+    if (router_tile and not prefill_order and 17 <= M <= 32 and N == 512 and K == 2048
+            and topk == 10 and shared_expert_id == 512 and not write_scores and _WELM_ROUTER_MAX32):
+        global _ROUTER_REPORTED
+        BLOCK_M, BLOCK_N, BLOCK_K, nw, top_warps = map(int, router_tile.split(':'))
+        if (BLOCK_M not in (16, 32) or BLOCK_N not in (16, 32, 64, 128)
+                or BLOCK_K not in (32, 64, 128, 256) or nw not in (1, 2, 4) or top_warps not in (1, 2, 4)):
+            raise ValueError('Invalid WeLM router tile')
+        if not _ROUTER_REPORTED and router_tile == _ROUTER_TILE:
+            print('WeLM router tile active', router_tile, flush=True)
+            _ROUTER_REPORTED = True
     split_k = min(split_k, K // BLOCK_K)
     assert K % (split_k * BLOCK_K) == 0
     if M >= _WELM_ROUTER_BLAS_MIN_M and x.stride(1) == 1:
@@ -216,7 +230,7 @@ def welm_fast_router_topk(
         WRITE_SCORES=write_scores,
         SHARED_ID=shared_expert_id,
         MAX32=_WELM_ROUTER_MAX32 and N == 512 and topk == 10,
-        num_warps=1,
+        num_warps=top_warps,
     )
     return topk_weights, topk_ids, (scores if write_scores else None)
 
